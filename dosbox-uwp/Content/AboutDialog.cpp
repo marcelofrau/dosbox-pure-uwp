@@ -41,8 +41,6 @@ void AboutDialog::Open(const std::wstring& versionStr)
     m_lines.push_back({ L"  DOSBox: the DOSBox Team", COL_GRAY, FONT_BODY, false });
     m_lines.push_back({ L"  ZillaLib: cross-platform framework", COL_GRAY, FONT_BODY, false });
     m_lines.push_back({ L"  RetroArch: libretro frontend", COL_GRAY, FONT_BODY, false });
-    m_lines.push_back({ L"  xb-xray: Diagnostics + LUA + REPL", COL_GRAY, FONT_BODY, false });
-    m_lines.push_back({ L"                   debugging tools", COL_DIM, FONT_SMALL, false });
 
     // Separator
     m_lines.push_back({ L"=", COL_DIM, FONT_SMALL, true });

@@ -71,6 +71,31 @@ namespace dosbox_uwp
         // Active CPU decoder name (Normal/Dynamic/Simple/etc), from the core.
         static const char* GetCpuDecoderName();
 
+        // Lock-free emulation performance telemetry (read by ProbeServer).
+        static constexpr int PERF_HISTORY_SIZE = 240;
+        struct EmuFrameSample
+        {
+            float run_ms;
+            float audio_ms;
+            float video_ms;
+            float pace_wait_ms;
+            uint8_t behind;
+            uint8_t dropped;
+        };
+        struct EmuPerfSnapshot
+        {
+            double emu_fps;
+            double target_fps;
+            uint64_t total_frames;
+            uint64_t pace_behind_count;
+            uint64_t video_dropped_frames;
+            std::vector<EmuFrameSample> samples; // oldest -> newest
+        };
+        static EmuPerfSnapshot GetPerfSnapshot(size_t maxSamples = PERF_HISTORY_SIZE);
+        static void ResetPerfCounters();
+        static std::map<std::string, std::string> GetOptionsSnapshot();
+        static bool IsPaused();
+
         // UI thread writes, emulation thread reads.
         static void SetKeyState(unsigned key, bool down);
         static void SetJoypadButton(unsigned id, bool held);
@@ -94,7 +119,7 @@ namespace dosbox_uwp
         void UnloadGameInternal();
         void RunFrame();
         bool ProcessCommands();
-        static void PaceFrame();
+        static float PaceFrame(bool& outBehind);
 
         enum class CoreCommand { LoadGame, UnloadGame, ToggleOSD, Shutdown };
         struct Command

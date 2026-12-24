@@ -165,7 +165,7 @@ bool XAudio2Output::Initialize()
 
     m_initialized = true;
     m_started = true;
-    m_bufptr = 0;
+    m_bufptr.store(0, std::memory_order_relaxed);
     m_writeBuffer = 0;
     m_buffers = 0;
     m_totalConsumed = 0;
@@ -183,7 +183,7 @@ size_t XAudio2Output::write_avail()
     std::lock_guard<std::mutex> lk(m_mutex);
     long buffers = InterlockedCompareExchange(&m_buffers, 0, 0);
     if (buffers < MAX_BUFFERS - 1)
-        return (size_t)SUBBUF_BYTES * (MAX_BUFFERS - (int)buffers - 1) - m_bufptr;
+        return (size_t)SUBBUF_BYTES * (MAX_BUFFERS - (int)buffers - 1) - m_bufptr.load(std::memory_order_relaxed);
     return 0;
 }
 
@@ -199,6 +199,7 @@ uint32_t XAudio2Output::Write(const int16_t* data, uint32_t frames)
     while (bytes)
     {
         size_t need;
+        unsigned curPtr;
         {
             // Serialize with UI-thread Flush/Stop/Start. The blocking slot
             // wait happens outside the lock (SubmitFullBuffer) so the UI
@@ -210,14 +211,16 @@ uint32_t XAudio2Output::Write(const int16_t* data, uint32_t frames)
                 m_started = true;
             }
 
-            need = (bytes < (uint32_t)(SUBBUF_BYTES - m_bufptr))
+            curPtr = m_bufptr.load(std::memory_order_relaxed);
+            need = (bytes < (uint32_t)(SUBBUF_BYTES - curPtr))
                 ? bytes
-                : (size_t)(SUBBUF_BYTES - m_bufptr);
+                : (size_t)(SUBBUF_BYTES - curPtr);
             if (need > 0)
             {
-                memcpy(m_buf + (size_t)m_writeBuffer * SUBBUF_BYTES + m_bufptr,
+                memcpy(m_buf + (size_t)m_writeBuffer * SUBBUF_BYTES + curPtr,
                     buffer, need);
-                m_bufptr += (unsigned)need;
+                curPtr += (unsigned)need;
+                m_bufptr.store(curPtr, std::memory_order_relaxed);
                 buffer += need;
                 written += (unsigned)need;
                 bytes -= (unsigned)need;
@@ -228,7 +231,7 @@ uint32_t XAudio2Output::Write(const int16_t* data, uint32_t frames)
         // now exhausted (RetroArch xa_write parity). The previous code only
         // submitted when bytes remained, deferring a full sub-buffer to the
         // next retro_run and adding up to a frame of latency.
-        if (m_bufptr == SUBBUF_BYTES)
+        if (curPtr == SUBBUF_BYTES)
         {
             // Underrun: ring empty AND playback already consumed data (guards
             // the initial prefill, where nothing has played yet).
@@ -264,7 +267,7 @@ bool XAudio2Output::SubmitFullBuffer()
                 }
 
                 InterlockedIncrement(&m_buffers);
-                m_bufptr = 0;
+                m_bufptr.store(0, std::memory_order_relaxed);
                 m_writeBuffer = (m_writeBuffer + 1) & MAX_BUFFERS_MASK;
                 return true;
             }
@@ -305,11 +308,11 @@ void XAudio2Output::Flush()
 
     {
         std::lock_guard<std::mutex> lk(m_mutex);
-        m_bufptr = 0;
+        m_bufptr.store(0, std::memory_order_relaxed);
         m_writeBuffer = 0;
         m_totalConsumed = 0;
-        m_underruns = 0;
-        m_overruns = 0;
+        InterlockedExchange(&m_underruns, 0);
+        InterlockedExchange(&m_overruns, 0);
     }
     spdlog::debug("[XA2] Flush: ring reset ({} waits)", waited);
 }
@@ -341,7 +344,13 @@ void XAudio2Output::OnBufferEnded()
 
 uint32_t XAudio2Output::GetQueuedFrames()
 {
-    std::lock_guard<std::mutex> lk(m_mutex);
     long buffers = InterlockedCompareExchange(&m_buffers, 0, 0);
-    return (uint32_t)(buffers * SUBBUF_FRAMES + m_bufptr / 4);
+    unsigned ptr = m_bufptr.load(std::memory_order_relaxed);
+    return (uint32_t)(buffers * SUBBUF_FRAMES + ptr / 4);
+}
+
+void XAudio2Output::ResetHealthCounters()
+{
+    InterlockedExchange(&m_underruns, 0);
+    InterlockedExchange(&m_overruns, 0);
 }

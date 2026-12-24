@@ -13,27 +13,6 @@
 #include <psapi.h>
 #include <SDL.h>
 
-#ifdef XB_INSPECTOR_ENABLED
-#include <xray/inspector.hpp>
-// File-scope variables expostas ao Lua REPL do XB-Inspector
-struct PerfStats {
-    double frame_ms, poll_ms, hud_ms, render_ms, total_ms;
-    double target_fps;
-    float fps;
-    char rom_name[256];
-};
-static PerfStats s_perf{};
-static float s_debug_fps = 0.0f;
-static double s_debug_target_fps = 60.0;
-static double s_debug_frame_ms = 0.0;
-static double s_debug_poll_ms = 0.0;
-static double s_debug_hud_ms = 0.0;
-static double s_debug_render_ms = 0.0;
-static double s_debug_total_ms = 0.0;
-static char s_rom_name[256] = "(none)";
-static std::atomic<bool> s_paused{false};
-#endif
-
 using namespace dosbox_uwp;
 using namespace Windows::Foundation;
 using namespace Windows::System::Threading;
@@ -121,88 +100,6 @@ dosbox_uwpMain::dosbox_uwpMain(const std::shared_ptr<DX::DeviceResources>& devic
         }
     }
 
-#ifdef XB_INSPECTOR_ENABLED
-    {
-        std::string logPath;
-        auto family = AnalyticsInfo::VersionInfo->DeviceFamily;
-        std::wstring fw(family->Data());
-        if (fw == L"Windows.Xbox")
-        {
-            CreateDirectoryA("E:\\dosbox", NULL);
-            CreateDirectoryA("E:\\dosbox\\logs", NULL);
-            logPath = "E:\\dosbox\\logs\\";
-        }
-        else
-        {
-            char tmp[MAX_PATH];
-            if (GetTempPathA(MAX_PATH, tmp) != 0)
-            {
-                std::string dir(tmp);
-                if (!dir.empty() && dir.back() == '\\')
-                    dir.pop_back();
-                CreateDirectoryA((dir + "\\dosbox-pure").c_str(), NULL);
-                CreateDirectoryA((dir + "\\dosbox-pure\\logs").c_str(), NULL);
-                logPath = dir + "\\dosbox-pure\\logs\\";
-            }
-        }
-        xb::Xray::set_log_path(logPath.c_str());
-        xb::Xray::start("dosbox-uwp");
-        {
-            auto family = Windows::System::Profile::AnalyticsInfo::VersionInfo->DeviceFamily;
-            std::wstring fw(family->Data());
-            char buf[64];
-            WideCharToMultiByte(CP_UTF8, 0, fw.c_str(), -1, buf, sizeof(buf), nullptr, nullptr);
-            xb::Xray::set_device_family(buf);
-        }
-        xb::Xray::bind("fps", &s_debug_fps);
-        xb::Xray::bind("target_fps", &s_debug_target_fps);
-        xb::Xray::bind("frame_ms", &s_debug_frame_ms);
-        xb::Xray::bind("poll_ms", &s_debug_poll_ms);
-        xb::Xray::bind("hud_ms", &s_debug_hud_ms);
-        xb::Xray::bind("render_ms", &s_debug_render_ms);
-        xb::Xray::bind("total_ms", &s_debug_total_ms);
-        xb::Xray::bind_string("rom_name", s_rom_name, sizeof(s_rom_name));
-
-        // Grouped struct — demonstrates bind_struct API
-        static const xb::struct_field perf_fields[] = {
-            xb::field("frame_ms",     &PerfStats::frame_ms),
-            xb::field("poll_ms",      &PerfStats::poll_ms),
-            xb::field("hud_ms",       &PerfStats::hud_ms),
-            xb::field("render_ms",    &PerfStats::render_ms),
-            xb::field("total_ms",     &PerfStats::total_ms),
-            xb::field("target_fps",   &PerfStats::target_fps),
-            xb::field("fps",          &PerfStats::fps),
-            xb::field("rom_name",     &PerfStats::rom_name),
-        };
-        xb::Xray::bind_struct("perf", &s_perf, perf_fields,
-            sizeof(perf_fields) / sizeof(perf_fields[0]));
-        xb::Xray::set_on_terminate([]() {
-            Windows::ApplicationModel::Core::CoreApplication::Exit();
-        });
-        xb::Xray::set_on_pause([]() {
-            s_paused = true;
-            while (s_paused) {
-                Sleep(100);
-                xb::Xray::update();
-            }
-        });
-        xb::Xray::set_on_continue([]() {
-            s_paused = false;
-        });
-        spdlog::info("{}", "--- XB-Inspector ---");
-        spdlog::info("File log dir: {}", logPath.empty() ? "(none)" : logPath);
-        uint16_t bp = xb::Xray::bound_port();
-        spdlog::info("ODS: ON  |  TCP port: {} ({})  |  REPL: ON", bp, bp ? "OK" : "BIND FAILED");
-
-        if (bp == 0) {
-            spdlog::error("[xray] TCP bind failed, continuing without inspector");
-        }
-        else {
-            spdlog::info("[xray] TCP port {} bound", bp);
-        }
-    }
-#endif
-
     // Wire FrontendMenu callbacks
     m_menu.onOpenFile = [this]() { m_menu.m_fileBrowser.Open(); };
     m_menu.m_fileBrowser.onFileSelected = [this](const std::wstring& path) {
@@ -276,6 +173,7 @@ dosbox_uwpMain::dosbox_uwpMain(const std::shared_ptr<DX::DeviceResources>& devic
         else if (!strcmp(key, "frontend_framelimit"))
         {
             m_frameLimitFps = atoi(value);
+            if (m_probeServer) m_probeServer->SetFrameLimitFps(m_frameLimitFps);
             // When switching to software timing, force syncInterval=0
             bool useVsync = (m_frameLimitFps == 0);
             if (useVsync) {
@@ -317,13 +215,31 @@ dosbox_uwpMain::dosbox_uwpMain(const std::shared_ptr<DX::DeviceResources>& devic
     }
 
     BootCore();
+
+    // Start lightweight HTTP REST probe server (port 9090..9099, Debug & Release)
+    m_probeServer = std::unique_ptr<ProbeServer>(new ProbeServer());
+    m_probeServer->SetCore(m_retroCore.get());
+    m_probeServer->SetAudio(m_xaudio2.get());
+    m_probeServer->SetFrameLimitFps(m_frameLimitFps);
+    {
+        auto family = AnalyticsInfo::VersionInfo->DeviceFamily;
+        std::wstring fw(family->Data());
+        char fbuf[64] = {};
+        WideCharToMultiByte(CP_UTF8, 0, fw.c_str(), -1, fbuf, sizeof(fbuf), nullptr, nullptr);
+        m_probeServer->SetDeviceFamily(fbuf);
+
+        auto ver = Windows::ApplicationModel::Package::Current->Id->Version;
+        char vbuf[64] = {};
+        sprintf_s(vbuf, "%u.%u.%u.%u", ver.Major, ver.Minor, ver.Build, ver.Revision);
+        m_probeServer->SetAppVersion(vbuf);
+    }
+    m_probeServer->Start(9090, 9099);
 }
 
 dosbox_uwpMain::~dosbox_uwpMain()
 {
-#ifdef XB_INSPECTOR_ENABLED
-    xb::Xray::stop();
-#endif
+    if (m_probeServer)
+        m_probeServer->Stop();
     m_retroCore->Shutdown();
     m_deviceResources->RegisterDeviceNotify(nullptr);
     // DoPacingSleep removed — visual frame rate (Present) handles timing; audio pacing via DRC
@@ -388,15 +304,12 @@ void dosbox_uwpMain::LoadRom(const std::wstring& path, std::vector<uint8_t> romD
     m_lastRequestedPath = path;
     m_lastRequestedOrigPath = originalPath.empty() ? path : originalPath;
 
-    // Extract filename for xray binding
-    auto slash = pathUtf8.find_last_of("/\\");
-    std::string fname = (slash != std::string::npos) ? pathUtf8.substr(slash + 1) : pathUtf8;
-#ifdef XB_INSPECTOR_ENABLED
-    strncpy_s(s_rom_name, fname.c_str(), sizeof(s_rom_name) - 1);
-    s_rom_name[sizeof(s_rom_name) - 1] = '\0';
-    strncpy_s(s_perf.rom_name, fname.c_str(), sizeof(s_perf.rom_name) - 1);
-    s_perf.rom_name[sizeof(s_perf.rom_name) - 1] = '\0';
-#endif
+    if (m_probeServer)
+    {
+        auto slash = pathUtf8.find_last_of("/\\");
+        std::string fname = (slash != std::string::npos) ? pathUtf8.substr(slash + 1) : pathUtf8;
+        m_probeServer->SetRomInfo(origUtf8.empty() ? pathUtf8 : origUtf8, fname);
+    }
 
     // Async: the emulation thread runs retro_load_game. Completion is polled
     // in Update() via ConsumeLoadResult().
@@ -445,10 +358,6 @@ void dosbox_uwpMain::Update()
         if (m_lastRetroRuns > 0)
             m_fpsLastFrame = now;
     }
-
-#ifdef XB_INSPECTOR_ENABLED
-    xb::Xray::update();
-#endif
 
     m_timer.Tick([&]()
     {
@@ -611,8 +520,6 @@ void dosbox_uwpMain::Update()
         {
             PollMouseButtons();
             PollKeyboard();
-            for (unsigned i = 0; i < 16; i++)
-                RetroCore::SetJoypadButton(i, false);
 
             // Analog sticks → RETRO_DEVICE_ANALOG (raw, core applies its own deadzone).
             // dosbox-pure bindings: Left → JOY1 axis, Right → JOY2 axis.
@@ -862,15 +769,6 @@ void dosbox_uwpMain::Update()
         {
             double frameMs = (double)(_t1.QuadPart - _t0.QuadPart) * 1000.0 / _freq.QuadPart;
             double targetFps = m_retroCore->IsLoaded() ? m_retroCore->GetTargetFps() : 60.0;
-            double targetMs = 1000.0 / targetFps;
-#ifdef XB_INSPECTOR_ENABLED
-            s_debug_fps = m_timer.GetFramesPerSecond();
-            s_debug_target_fps = targetFps;
-            s_debug_frame_ms = frameMs;
-            s_perf.fps = s_debug_fps;
-            s_perf.target_fps = s_debug_target_fps;
-            s_perf.frame_ms = s_debug_frame_ms;
-#endif
             // Per-tick accumulation for the 1Hz [HEALTH] log.
             s_healthFrameSum += frameMs;
             s_healthFrameCount++;
@@ -1021,16 +919,13 @@ void dosbox_uwpMain::Update()
         }
 
         QueryPerformanceCounter(&_t3);
-#ifdef XB_INSPECTOR_ENABLED
-        s_debug_poll_ms = (double)(_t0.QuadPart) * 1000.0 / _freq.QuadPart;
-        s_debug_hud_ms = (double)(_t2.QuadPart - _t1.QuadPart) * 1000.0 / _freq.QuadPart;
-        s_debug_render_ms = (double)(_t3.QuadPart - _t2.QuadPart) * 1000.0 / _freq.QuadPart;
-        s_debug_total_ms = (double)(_t3.QuadPart - _t0.QuadPart) * 1000.0 / _freq.QuadPart;
-        s_perf.poll_ms = s_debug_poll_ms;
-        s_perf.hud_ms = s_debug_hud_ms;
-        s_perf.render_ms = s_debug_render_ms;
-        s_perf.total_ms = s_debug_total_ms;
-#endif
+        if (m_probeServer)
+        {
+            float updMs = (float)((double)(_t3.QuadPart - _t0.QuadPart) * 1000.0 / (double)_freq.QuadPart);
+            m_probeServer->RecordUpdateMs(updMs);
+            m_probeServer->SetMenuVisible(m_menu.IsVisible());
+            m_probeServer->SetUiFps(m_timer.GetFramesPerSecond());
+        }
         {
             static unsigned _tc = 0;
             _tc++;
@@ -1067,6 +962,10 @@ bool dosbox_uwpMain::Render()
     if (m_timer.GetFrameCount() == 0)
         return false;
 
+    LARGE_INTEGER rt0, rt1;
+    QueryPerformanceCounter(&rt0);
+    bool acquiredFrame = false;
+
     auto context = m_deviceResources->GetD3DDeviceContext();
     ID3D11RenderTargetView *const targets[1] = { m_deviceResources->GetBackBufferRenderTargetView() };
     context->OMSetRenderTargets(1, targets, m_deviceResources->GetDepthStencilView());
@@ -1078,6 +977,7 @@ bool dosbox_uwpMain::Render()
         RetroCore::FrameView frame;
         if (RetroCore::AcquireFrame(frame))
         {
+            acquiredFrame = true;
             m_retroD3D11->UpdateVideoFrame(
                 frame.data, frame.w, frame.h, frame.pitch);
             RetroCore::ReleaseFrame();
@@ -1191,6 +1091,13 @@ bool dosbox_uwpMain::Render()
     if (hr == D2DERR_RECREATE_TARGET)
     {
         m_cursorBrush.Reset();
+    }
+
+    QueryPerformanceCounter(&rt1);
+    if (m_probeServer)
+    {
+        float renMs = (float)((double)(rt1.QuadPart - rt0.QuadPart) * 1000.0 / (double)m_qpcFreq.QuadPart);
+        m_probeServer->RecordRenderMs(renMs, acquiredFrame);
     }
 
     return true;
@@ -1604,6 +1511,8 @@ void dosbox_uwpMain::PauseEmulation()
 {
     if (m_retroCore)
         m_retroCore->Pause();
+    if (m_xaudio2)
+        m_xaudio2->Stop();
     spdlog::info("[dosbox-uwp] Emulation paused");
 }
 
@@ -1616,6 +1525,8 @@ void dosbox_uwpMain::ResumeEmulation()
 
 void dosbox_uwpMain::ShutdownNow()
 {
+    if (m_probeServer)
+        m_probeServer->Stop();
     if (m_retroCore)
         m_retroCore->Shutdown();
     spdlog::info("[dosbox-uwp] Emulation thread joined (ShutdownNow)");

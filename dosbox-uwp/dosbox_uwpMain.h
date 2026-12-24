@@ -10,6 +10,7 @@
 #include "Content\RetroD3D11Renderer.h"
 #include "Content\XAudio2Output.h"
 #include "Content\FrontendMenu.h"
+#include "Content\ProbeServer.h"
 
 namespace dosbox_uwp
 {
@@ -53,6 +54,7 @@ namespace dosbox_uwp
         int GetLastRetroRuns() const { return m_lastRetroRuns; }
         double GetTargetFps() const { return m_retroCore ? m_retroCore->GetTargetFps() : 60.0; }
         int GetFrameLimitFps() const { return m_frameLimitFps; }
+        void RecordPresentMs(float ms) { if (m_probeServer) m_probeServer->RecordPresentMs(ms); }
         void ActivateLoadingScreen() {
             m_loadState = LOAD_BOOTING;
             m_loadingActive = true;
@@ -73,6 +75,7 @@ namespace dosbox_uwp
         std::unique_ptr<RetroScreenRenderer> m_retroScreen;
         std::unique_ptr<RetroD3D11Renderer> m_retroD3D11;
         std::unique_ptr<XAudio2Output> m_xaudio2;
+        std::unique_ptr<ProbeServer> m_probeServer;
         FrontendMenu m_menu;
 
         DX::StepTimer m_timer;

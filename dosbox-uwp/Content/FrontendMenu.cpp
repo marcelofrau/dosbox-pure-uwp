@@ -367,7 +367,6 @@ void FrontendMenu::BuildMenuTree()
         { "Audio",               MenuAction::AUDIO },
         { "",                    MenuAction::NONE },
         { "Reset All Settings",  MenuAction::RESET_ALL_SETTINGS },
-        { "Clear Logs",          MenuAction::CLEAR_LOGS },
         { "",                    MenuAction::NONE },
         { "Back",                MenuAction::BACK },
     };
@@ -2120,60 +2119,6 @@ void FrontendMenu::OnConfirm()
                 m_selected = m_panelSavedSelected;
                 m_scrollOffset = m_panelSavedScrollOffset;
                 ShowToast(L"History cleared");
-            });
-            break;
-        }
-
-        case MenuAction::CLEAR_LOGS:
-        {
-            spdlog::debug("[FrontendMenu] CLEAR_LOGS -> confirm");
-            m_confirmDialog.Open("Clear all log files?\nThis cannot be undone.",
-                ConfirmDialog::CONFIRM, [this](bool confirmed)
-            {
-                if (!confirmed) return;
-                spdlog::debug("[FrontendMenu] CLEAR_LOGS confirmed");
-
-                // Determine log directory (same logic as dosbox_uwpMain.cpp)
-                wchar_t logDir[MAX_PATH] = {};
-                try {
-                    auto installPath = Windows::ApplicationModel::Package::Current->InstalledLocation->Path;
-                    // Xbox: E:\dosbox\logs\, Windows: %TEMP%\dosbox-pure\logs\
-                    wcscpy_s(logDir, installPath->Data());
-                    // Fallback to TEMP
-                    wchar_t tempDir[MAX_PATH];
-                    if (GetTempPathW(MAX_PATH, tempDir) > 0) {
-                        wcscpy_s(logDir, tempDir);
-                        wcscat_s(logDir, L"dosbox-pure\\logs\\");
-                    }
-                } catch (...) {
-                    wchar_t tempDir[MAX_PATH];
-                    if (GetTempPathW(MAX_PATH, tempDir) > 0) {
-                        wcscpy_s(logDir, tempDir);
-                        wcscat_s(logDir, L"dosbox-pure\\logs\\");
-                    }
-                }
-
-                // Delete all xray-*.log and xray-*.log.gz files
-                wchar_t pattern[MAX_PATH];
-                WIN32_FIND_DATAW findData;
-                wcscpy_s(pattern, logDir);
-                wcscat_s(pattern, L"xray-*.*");
-                HANDLE hFind = FindFirstFileW(pattern, &findData);
-                int deleted = 0;
-                if (hFind != INVALID_HANDLE_VALUE) {
-                    do {
-                        if (!(findData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
-                            wchar_t fullPath[MAX_PATH];
-                            wcscpy_s(fullPath, logDir);
-                            wcscat_s(fullPath, findData.cFileName);
-                            if (DeleteFileW(fullPath)) deleted++;
-                        }
-                    } while (FindNextFileW(hFind, &findData));
-                    FindClose(hFind);
-                }
-
-                ShowToast(L"Logs cleared");
-                spdlog::info("[FrontendMenu] CLEAR_LOGS: deleted {} log files", deleted);
             });
             break;
         }

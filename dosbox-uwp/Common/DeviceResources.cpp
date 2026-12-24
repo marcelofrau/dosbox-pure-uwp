@@ -88,8 +88,8 @@ void DX::DeviceResources::CreateDeviceIndependentResources()
 	D2D1_FACTORY_OPTIONS options;
 	ZeroMemory(&options, sizeof(D2D1_FACTORY_OPTIONS));
 
-#if defined(_DEBUG)
-	// If the project is in a debug build, enable Direct2D debugging via SDK Layers.
+#if defined(_DEBUG) && defined(ENABLE_DX_DEBUG_LAYERS)
+	// Opt-in only: D2D debug layer (d2d1debug3.dll) adds heavy overhead on Xbox.
 	options.debugLevel = D2D1_DEBUG_LEVEL_INFORMATION;
 #endif
 
@@ -130,10 +130,10 @@ void DX::DeviceResources::CreateDeviceResources()
 	// than the API default. It is required for compatibility with Direct2D.
 	UINT creationFlags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
 
-#if defined(_DEBUG)
+#if defined(_DEBUG) && defined(ENABLE_DX_DEBUG_LAYERS)
 	if (DX::SdkLayersAvailable())
 	{
-		// If the project is in a debug build, enable debugging via SDK Layers with this flag.
+		// Opt-in only: D3D11 SDK layers (d3d11_3SDKLayers.dll) add heavy overhead on Xbox.
 		creationFlags |= D3D11_CREATE_DEVICE_DEBUG;
 	}
 #endif

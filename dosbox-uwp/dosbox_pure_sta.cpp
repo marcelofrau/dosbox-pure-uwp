@@ -7,12 +7,10 @@
 
 extern "C" void dbp_log_info(const char* msg)
 {
-#ifdef XB_INSPECTOR_ENABLED
     std::string s(msg);
     if (!s.empty() && s.back() == '\n')
         s.pop_back();
     spdlog::info("{}", s);
-#endif
 }
 #ifdef MOUSE_SUPPORT
 #include "Content/RetroCore.h"
@@ -23,6 +21,7 @@ int DBPS_SaveSlotIndex = 0;
 std::string DBPS_BrowsePath;
 
 void DBPS_OnContentLoad(const char*, const char*, size_t) {}
+void DBPS_OnReset() {}
 void DBPS_SubmitOSDFrame(const void*, unsigned, unsigned) {}
 void DBPS_GetMouse(short& mx, short& my, bool)
 {

@@ -8,13 +8,13 @@
       <UniqueIdentifier>5040301e-eee6-4235-9ed1-269f2217f627</UniqueIdentifier>
       <Extensions>bmp;fbx;gif;jpg;jpeg;tga;tiff;tif;png</Extensions>
     </Filter>
-	<Filter Include="Content">
+    <Filter Include="Content">
       <UniqueIdentifier>fdf90630-9762-429c-a54b-cf229b39ce70</UniqueIdentifier>
     </Filter>
     <ClInclude Include="Common\DirectXHelper.h">
       <Filter>Common</Filter>
     </ClInclude>
-	<ClInclude Include="Common\StepTimer.h">
+    <ClInclude Include="Common\StepTimer.h">
       <Filter>Common</Filter>
     </ClInclude>
     <ClInclude Include="Common\DeviceResources.h">
@@ -23,7 +23,7 @@
     <ClCompile Include="Common\DeviceResources.cpp">
       <Filter>Common</Filter>
     </ClCompile>
-	<ClInclude Include="Content\Sample3DSceneRenderer.h">
+    <ClInclude Include="Content\Sample3DSceneRenderer.h">
       <Filter>Content</Filter>
     </ClInclude>
     <ClInclude Include="Content\SampleFpsTextRenderer.h">
@@ -35,7 +35,7 @@
     <ClInclude Include="Content\SdlInput.h">
       <Filter>Content</Filter>
     </ClInclude>
-	<ClCompile Include="Content\Sample3DSceneRenderer.cpp">
+    <ClCompile Include="Content\Sample3DSceneRenderer.cpp">
       <Filter>Content</Filter>
     </ClCompile>
     <ClCompile Include="Content\SampleFpsTextRenderer.cpp">
@@ -80,7 +80,7 @@
     <ClCompile Include="Content\RetroD3D11Renderer.cpp">
       <Filter>Content</Filter>
     </ClCompile>
-	<FxCompile Include="Content\SamplePixelShader.hlsl">
+    <FxCompile Include="Content\SamplePixelShader.hlsl">
       <Filter>Content</Filter>
     </FxCompile>
     <FxCompile Include="Content\SampleVertexShader.hlsl">
@@ -109,17 +109,162 @@
     <Content Include="Assets\beep.wav">
       <Filter>Assets</Filter>
     </Content>
-    <Content Include="Assets\logo.bmp">
-      <Filter>Assets</Filter>
-    </Content>
     <Content Include="Assets\EPA_logo.png">
-      <Filter>Assets</Filter>
-    </Content>
-    <Content Include="Assets\fluentui-optical-disk-100.bmp">
       <Filter>Assets</Filter>
     </Content>
     <Content Include="Assets\Fonts\VCR_OSD_MONO_1.001.ttf">
       <Filter>Assets</Filter>
     </Content>
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="App.cpp" />
+    <ClCompile Include="dosbox_uwpMain.cpp" />
+    <ClCompile Include="Content\XAudio2Output.cpp" />
+    <ClCompile Include="Content\RetroCore.cpp" />
+    <ClCompile Include="Content\RetroScreenRenderer.cpp" />
+    <ClCompile Include="pch.cpp" />
+    <ClCompile Include="$(DBPDir)src\cpu\callback.cpp" />
+    <ClCompile Include="local\dosbox-pure\src\cpu\core_dyn_x86.cpp" />
+    <ClCompile Include="local\dosbox-pure\src\cpu\core_dynrec.cpp" />
+    <ClCompile Include="$(DBPDir)src\cpu\core_full.cpp" />
+    <ClCompile Include="$(DBPDir)src\cpu\core_normal.cpp" />
+    <ClCompile Include="$(DBPDir)src\cpu\core_prefetch.cpp" />
+    <ClCompile Include="$(DBPDir)src\cpu\core_simple.cpp" />
+    <ClCompile Include="$(DBPDir)src\cpu\cpu.cpp" />
+    <ClCompile Include="$(DBPDir)src\cpu\flags.cpp" />
+    <ClCompile Include="$(DBPDir)src\cpu\modrm.cpp" />
+    <ClCompile Include="$(DBPDir)src\cpu\paging.cpp" />
+    <ClCompile Include="$(DBPDir)src\dbp_network.cpp" />
+    <ClCompile Include="local\dosbox-pure\src\dbp_serialize.cpp" />
+    <ClCompile Include="$(DBPDir)src\dos\cdrom_image.cpp" />
+    <ClCompile Include="$(DBPDir)src\dos\cdrom.cpp" />
+    <ClCompile Include="$(DBPDir)src\dos\dos_classes.cpp" />
+    <ClCompile Include="$(DBPDir)src\dos\dos_devices.cpp" />
+    <ClCompile Include="$(DBPDir)src\dos\dos_execute.cpp" />
+    <ClCompile Include="$(DBPDir)src\dos\dos_files.cpp" />
+    <ClCompile Include="$(DBPDir)src\dos\dos_ioctl.cpp" />
+    <ClCompile Include="$(DBPDir)src\dos\dos_keyboard_layout.cpp" />
+    <ClCompile Include="$(DBPDir)src\dos\dos_memory.cpp" />
+    <ClCompile Include="$(DBPDir)src\dos\dos_misc.cpp" />
+    <ClCompile Include="$(DBPDir)src\dos\dos_mscdex.cpp" />
+    <ClCompile Include="$(DBPDir)src\dos\dos_programs.cpp" />
+    <ClCompile Include="$(DBPDir)src\dos\dos_tables.cpp" />
+    <ClCompile Include="$(DBPDir)src\dos\dos.cpp" />
+    <ClCompile Include="local\dosbox-pure\src\dos\drive_cache.cpp" />
+    <ClCompile Include="$(DBPDir)src\dos\drive_fat.cpp" />
+    <ClCompile Include="$(DBPDir)src\dos\drive_iso.cpp" />
+    <ClCompile Include="$(DBPDir)src\dos\drive_local.cpp" />
+    <ClCompile Include="$(DBPDir)src\dos\drive_memory.cpp" />
+    <ClCompile Include="$(DBPDir)src\dos\drive_mirror.cpp" />
+    <ClCompile Include="$(DBPDir)src\dos\drive_overlay.cpp" />
+    <ClCompile Include="$(DBPDir)src\dos\drive_patch.cpp" />
+    <ClCompile Include="$(DBPDir)src\dos\drive_union.cpp" />
+    <ClCompile Include="$(DBPDir)src\dos\drive_virtual.cpp" />
+    <ClCompile Include="$(DBPDir)src\dos\drive_zip.cpp" />
+    <ClCompile Include="$(DBPDir)src\dos\drives.cpp" />
+    <ClCompile Include="$(DBPDir)src\dosbox.cpp" />
+    <ClCompile Include="$(DBPDir)src\fpu\fpu.cpp" />
+    <ClCompile Include="local\dosbox-pure\src\gui\midi.cpp" />
+    <ClCompile Include="$(DBPDir)src\gui\render_scalers.cpp" />
+    <ClCompile Include="$(DBPDir)src\gui\render.cpp" />
+    <ClCompile Include="$(DBPDir)src\hardware\adlib.cpp" />
+    <ClCompile Include="$(DBPDir)src\hardware\cmos.cpp" />
+    <ClCompile Include="$(DBPDir)src\hardware\dbopl.cpp" />
+    <ClCompile Include="$(DBPDir)src\hardware\disney.cpp" />
+    <ClCompile Include="$(DBPDir)src\hardware\dma.cpp" />
+    <ClCompile Include="$(DBPDir)src\hardware\gameblaster.cpp" />
+    <ClCompile Include="$(DBPDir)src\hardware\gus.cpp" />
+    <ClCompile Include="$(DBPDir)src\hardware\hardware.cpp" />
+    <ClCompile Include="$(DBPDir)src\hardware\ide.cpp" />
+    <ClCompile Include="$(DBPDir)src\hardware\iohandler.cpp" />
+    <ClCompile Include="$(DBPDir)src\hardware\joystick.cpp" />
+    <ClCompile Include="$(DBPDir)src\hardware\keyboard.cpp" />
+    <ClCompile Include="$(DBPDir)src\hardware\mame\saa1099.cpp" />
+    <ClCompile Include="$(DBPDir)src\hardware\mame\sn76496.cpp" />
+    <ClCompile Include="$(DBPDir)src\hardware\memory.cpp" />
+    <ClCompile Include="$(DBPDir)src\hardware\mixer.cpp" />
+    <ClCompile Include="$(DBPDir)src\hardware\mpu401.cpp" />
+    <ClCompile Include="$(DBPDir)src\hardware\nukedopl3.cpp" />
+    <ClCompile Include="$(DBPDir)src\hardware\nukedsc55.cpp" />
+    <ClCompile Include="$(DBPDir)src\hardware\pci_bus.cpp" />
+    <ClCompile Include="$(DBPDir)src\hardware\pcspeaker.cpp" />
+    <ClCompile Include="$(DBPDir)src\hardware\pic.cpp" />
+    <ClCompile Include="$(DBPDir)src\hardware\sblaster.cpp" />
+    <ClCompile Include="$(DBPDir)src\hardware\serialport\serialdummy.cpp" />
+    <ClCompile Include="$(DBPDir)src\hardware\serialport\serialport.cpp" />
+    <ClCompile Include="$(DBPDir)src\hardware\tandy_sound.cpp" />
+    <ClCompile Include="$(DBPDir)src\hardware\timer.cpp" />
+    <ClCompile Include="$(DBPDir)src\hardware\vga_attr.cpp" />
+    <ClCompile Include="$(DBPDir)src\hardware\vga_crtc.cpp" />
+    <ClCompile Include="$(DBPDir)src\hardware\vga_dac.cpp" />
+    <ClCompile Include="$(DBPDir)src\hardware\vga_draw.cpp" />
+    <ClCompile Include="$(DBPDir)src\hardware\vga_gfx.cpp" />
+    <ClCompile Include="$(DBPDir)src\hardware\vga_memory.cpp" />
+    <ClCompile Include="$(DBPDir)src\hardware\vga_misc.cpp" />
+    <ClCompile Include="$(DBPDir)src\hardware\vga_other.cpp" />
+    <ClCompile Include="$(DBPDir)src\hardware\vga_paradise.cpp" />
+    <ClCompile Include="$(DBPDir)src\hardware\vga_s3.cpp" />
+    <ClCompile Include="$(DBPDir)src\hardware\vga_seq.cpp" />
+    <ClCompile Include="$(DBPDir)src\hardware\vga_tseng.cpp" />
+    <ClCompile Include="$(DBPDir)src\hardware\vga_xga.cpp" />
+    <ClCompile Include="$(DBPDir)src\hardware\vga.cpp" />
+    <ClCompile Include="$(DBPDir)src\hardware\voodoo.cpp" />
+    <ClCompile Include="$(DBPDir)src\ints\bios_disk.cpp" />
+    <ClCompile Include="$(DBPDir)src\ints\bios_keyboard.cpp" />
+    <ClCompile Include="$(DBPDir)src\ints\bios.cpp" />
+    <ClCompile Include="$(DBPDir)src\ints\ems.cpp" />
+    <ClCompile Include="$(DBPDir)src\ints\int10_char.cpp" />
+    <ClCompile Include="$(DBPDir)src\ints\int10_memory.cpp" />
+    <ClCompile Include="$(DBPDir)src\ints\int10_misc.cpp" />
+    <ClCompile Include="$(DBPDir)src\ints\int10_modes.cpp" />
+    <ClCompile Include="$(DBPDir)src\ints\int10_pal.cpp" />
+    <ClCompile Include="$(DBPDir)src\ints\int10_put_pixel.cpp" />
+    <ClCompile Include="$(DBPDir)src\ints\int10_vesa.cpp" />
+    <ClCompile Include="$(DBPDir)src\ints\int10_video_state.cpp" />
+    <ClCompile Include="$(DBPDir)src\ints\int10_vptable.cpp" />
+    <ClCompile Include="$(DBPDir)src\ints\int10.cpp" />
+    <ClCompile Include="$(DBPDir)src\ints\mouse.cpp" />
+    <ClCompile Include="$(DBPDir)src\ints\xms.cpp" />
+    <ClCompile Include="local\dosbox-pure\src\misc\cross.cpp" />
+    <ClCompile Include="$(DBPDir)src\misc\messages.cpp" />
+    <ClCompile Include="$(DBPDir)src\misc\programs.cpp" />
+    <ClCompile Include="$(DBPDir)src\misc\setup.cpp" />
+    <ClCompile Include="$(DBPDir)src\misc\support.cpp" />
+    <ClCompile Include="$(DBPDir)src\shell\shell_batch.cpp" />
+    <ClCompile Include="$(DBPDir)src\shell\shell_cmds.cpp" />
+    <ClCompile Include="$(DBPDir)src\shell\shell_misc.cpp" />
+    <ClCompile Include="$(DBPDir)src\shell\shell.cpp" />
+    <ClCompile Include="$(LrCommonDir)vfs\vfs_implementation_uwp.cpp" />
+    <ClCompile Include="local\dosbox-pure\dosbox_pure_libretro.cpp" />
+    <ClCompile Include="$(LrCommonDir)encodings\encoding_utf.c" />
+    <ClCompile Include="$(LrCommonDir)compat\compat_strl.c" />
+    <ClCompile Include="$(DBPDir)keyb2joypad.cpp" />
+    <ClCompile Include="Content\ProbeServer.cpp" />
+    <ClCompile Include="dosbox_pure_sta.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="App.h" />
+    <ClInclude Include="dosbox_uwpMain.h" />
+    <ClInclude Include="Content\XAudio2Output.h" />
+    <ClInclude Include="Content\ProbeServer.h" />
+    <ClInclude Include="pch.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <Image Include="Assets\StoreLogo.png">
+      <Filter>Assets</Filter>
+    </Image>
+    <Image Include="Assets\Square71x71Logo.scale-200.png">
+      <Filter>Assets</Filter>
+    </Image>
+    <Image Include="Assets\Square310x310Logo.scale-200.png">
+      <Filter>Assets</Filter>
+    </Image>
+  </ItemGroup>
+  <ItemGroup>
+    <AppxManifest Include="Package.appxmanifest" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="$(UwpDepBase)\x64\bin\SDL2.dll" />
+    <None Include="$(UwpDepBase)\x64\bin\libuwp.dll" />
   </ItemGroup>
 </Project>

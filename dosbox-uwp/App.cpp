@@ -155,7 +155,12 @@ void App::Run()
 
 			if (m_main->Render())
 			{
+				LARGE_INTEGER pt1, pt2;
+				QueryPerformanceCounter(&pt1);
 				m_deviceResources->Present(m_deviceResources->GetSyncInterval(), 0);
+				QueryPerformanceCounter(&pt2);
+				float presentMs = (float)((double)(pt2.QuadPart - pt1.QuadPart) * 1000.0 / (double)m_perfFrequency.QuadPart);
+				m_main->RecordPresentMs(presentMs);
 			}
 
 			// UI thread pacing. The emulation thread is paced by the blocking

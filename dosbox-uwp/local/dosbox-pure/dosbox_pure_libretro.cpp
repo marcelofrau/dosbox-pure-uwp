@@ -59,7 +59,7 @@ static retro_system_av_info av_info;
 static enum DBP_State : Bit8u { DBPSTATE_BOOT, DBPSTATE_EXITED, DBPSTATE_SHUTDOWN, DBPSTATE_REBOOT, DBPSTATE_FIRST_FRAME, DBPSTATE_RUNNING } dbp_state;
 static enum DBP_SerializeMode : Bit8u { DBPSERIALIZE_STATES, DBPSERIALIZE_REWIND, DBPSERIALIZE_DISABLED } dbp_serializemode;
 static bool dbp_game_running, dbp_pause_events, dbp_paused_midframe, dbp_frame_pending, dbp_biosreboot, dbp_biospoweroff, dbp_system_cached, dbp_system_scannable, dbp_refresh_memmaps;
-static bool dbp_optionsupdatecallback, dbp_reboot_set64mem, dbp_use_network, dbp_had_game_running, dbp_strict_mode, dbp_legacy_save, dbp_wasloaded, dbp_skip_c_mount;
+static bool dbp_optionsupdatecallback, dbp_reboot_set64mem, dbp_use_network, dbp_had_game_running, dbp_strict_mode, dbp_legacy_save, dbp_save_name, dbp_wasloaded, dbp_skip_c_mount;
 static signed char dbp_menu_time, dbp_conf_loading, dbp_reboot_machine;
 static Bit8u dbp_alphablend_base;
 static float dbp_auto_target, dbp_last_fastforward;
@@ -89,7 +89,7 @@ static struct retro_hw_render_callback dbp_hw_render;
 static void (*dbp_opengl_draw)(const DBP_Buffer& buf);
 
 // DOSBOX DISC MANAGEMENT
-struct DBP_Image { std::string path, longpath; bool mounted = false, remount = false, image_disk = false, imgmount = false, imfat = false, imiso = false, imzip = false; char drive; int dirlen, dd; };
+struct DBP_Image { std::string path, longpath; bool mounted = false, remount = false, image_disk = false, tmpmount = false; char imgmount_type = 0, drive; int dirlen, dd; };
 static std::vector<DBP_Image> dbp_images;
 static std::vector<std::string> dbp_osimages, dbp_shellzips;
 static StringToPointerHashMap<void> dbp_vdisk_filter;
@@ -225,6 +225,7 @@ static DBP_Interceptor *dbp_intercept, *dbp_intercept_next;
 bool dbp_uwp_osd_open = false;
 
 static void DBP_SetIntercept(DBP_Interceptor* intercept) { if (!dbp_intercept) dbp_intercept = intercept; dbp_intercept_next = intercept; }
+
 // LIBRETRO CALLBACKS
 #ifndef ANDROID
 static void retro_fallback_log(enum retro_log_level level, const char *fmt, ...)
@@ -319,8 +320,6 @@ static const char* retro_get_variable(const char* key, const char* default_value
 void DBP_DOSBOX_ForceShutdown(const Bitu = 0);
 void DBP_CPU_ModifyCycles(const char* val, const char* params = NULL);
 void DBP_KEYBOARD_ReleaseKeys();
-void DBP_CGA_SetModelAndComposite(bool new_model, Bitu new_comp_mode);
-void DBP_Hercules_SetPalette(Bit8u pal);
 void DBP_SetMountSwappingRequested();
 Bit32u DBP_MIXER_GetFrequency();
 Bit32u DBP_MIXER_DoneSamplesCount();
@@ -843,7 +842,7 @@ static std::string DBP_GetSaveFile(DBP_SaveFileType type, const char** out_filen
 			{
 				char dta_name[DOS_NAMELENGTH_ASCII]; Bit32u dta_size; Bit16u dta_date, dta_time; Bit8u dta_attr;
 				dta.GetResult(dta_name, dta_size, dta_date, dta_time, dta_attr);
-				if (drv->GetLongFileName(dta_name, savename) && (savenamelen = strlen(savename)) > 9 && !strncasecmp(savename + savenamelen - 9, ".SAVENAME", 9)) break;
+				if (drv->GetLongFileName(dta_name, savename) && (savenamelen = strlen(savename)) > 9 && !strncasecmp(savename + savenamelen - 9, ".SAVENAME", 9)) { dbp_save_name = true; break; }
 				savenamelen = 0;
 			}
 			dos.dta(save_dta);
@@ -964,12 +963,10 @@ static DOS_Drive* DBP_Mount(unsigned image_index = 0, bool unmount_existing = tr
 	if (remount_letter) letter = remount_letter;
 
 	std::string path_no_fragment;
-	if (dbpimage && dbpimage->imgmount)
+	if (dbpimage && dbpimage->imgmount_type)
 	{
 		// somewhat dangerous to set ext as not part of path but it is OK for the IMG and ISO code paths below
-		if (dbpimage->imfat) ext = "IMG";
-		if (dbpimage->imiso) ext = "ISO";
-		if (dbpimage->imzip) ext = "ZIP";
+		if (dbpimage->imgmount_type != 'Z') ext = (dbpimage->imgmount_type == 'F' ? "IMG" : "ISO");
 		if (!remount_letter) letter = remount_letter = dbpimage->drive;
 	}
 	else if (fragment)
@@ -997,13 +994,7 @@ static DOS_Drive* DBP_Mount(unsigned image_index = 0, bool unmount_existing = tr
 			// When loading a DOSC file, load the corresponding DOSZ file, but strip out a [VARIANT] specifier at the end.
 			std::string dosz_path(path);
 			dosz_path.back() = (ext[3] == 'c' ? 'z' : 'Z'); // swap dosc -> dosz with same capitalization
-			if (const char* dosc_variant = (ext[-2] == ']' ? strrchr(path_file, '[') : NULL))
-			{
-				while (dosc_variant > path_file && dosc_variant[-1] == ' ') dosc_variant--;
-				size_t dosc_variant_len = (ext - 1 - dosc_variant);
-				dosz_path.erase(dosc_variant - path, dosc_variant_len);
-			}
-			drive = zipDrive::MountWithDependencies(dosz_path.c_str(), ziperr, dbp_strict_mode, dbp_legacy_save, path);
+			drive = zipDrive::MountWithDependencies(dosz_path.c_str(), ziperr, dbp_strict_mode, dbp_legacy_save);
 		}
 		if (!drive)
 		{
@@ -1256,14 +1247,13 @@ static void DBP_Remount(char drive1, char drive2)
 
 void DBP_ImgMountLoadDisks(char drive, const std::vector<std::string>& paths, bool fat, bool iso, bool zip)
 {
+	const size_t oldcount = dbp_images.size();
 	for (const std::string& path : paths)
 	{
 		DBP_Image& i = dbp_images[DBP_AppendImage(path.c_str(), false)];
 		i.drive = drive;
-		i.imgmount = true;
-		i.imfat = fat;
-		i.imiso = iso;
-		i.imzip = zip;
+		i.imgmount_type = (zip ? 'Z' : (fat ? 'F' : (iso ? 'I' : 'I')));
+		if (&i >= (&dbp_images[0] + oldcount)) i.tmpmount = true;
 	}
 	DBP_Mount(DBP_AppendImage(paths[0].c_str(), false));
 }
@@ -1421,11 +1411,11 @@ static std::vector<std::string>& DBP_ScanSystem(bool force_midi_scan)
 			size_t ln = strlen(entry_name);
 			if (vfs.iface->dirent_is_dir(dir) && strcmp(entry_name, ".") && strcmp(entry_name, ".."))
 				subdirs.emplace_back(path.assign(subdir).append(subdir.length() ? "/" : "").append(entry_name));
-			else if ((ln > 4 && !strncasecmp(entry_name + ln - 4, ".SF", 3)) || (ln > 12 && !strcasecmp(entry_name + ln - 12, "_CONTROL.ROM")))
+			else if ((ln > 4 && !strncasecmp(entry_name + ln - 4, ".SF", 3)) || (ln > 12 && !strcasecmp(entry_name + ln - 12, "_CONTROL.ROM")) || (ln >= 8 && !strcasecmp(entry_name + ln - 8, "ROM1.BIN") && (ln < 12 || strcasecmp(entry_name + ln - 12, "WAVEROM1.BIN"))))
 			{
 				dynstr.emplace_back(path.assign(subdir).append(subdir.length() ? "/" : "").append(entry_name));
-				dynstr.emplace_back((entry_name[ln-2]|0x20) == 'f' ? "General MIDI SoundFont" : "Roland MT-32/CM-32L");
-				dynstr.back().append(": ").append(path, 0, path.size() - ((entry_name[ln-2]|0x20) == 'f' ? 4 : 12));
+				dynstr.emplace_back(((entry_name[ln-2]|0x20) == 'f') ? "General MIDI SoundFont" : ((entry_name[ln-2]|0x20) == 'o') ? "Roland MT-32/CM-32L" : "Sound Canvas SC-55");
+				dynstr.back().append(": ").append(path, 0, path.size() - (((entry_name[ln-2]|0x20) == 'f') ? 4 : ((entry_name[ln-2]|0x20) == 'o') ? 12 : 5));
 			}
 			else if (ln > 4 && (!strcasecmp(entry_name + ln - 4, ".IMG") || !strcasecmp(entry_name + ln - 4, ".IMA") || !strcasecmp(entry_name + ln - 4, ".VHD")))
 			{
@@ -1439,6 +1429,7 @@ static std::vector<std::string>& DBP_ScanSystem(bool force_midi_scan)
 			{
 				dbp_shellzips.emplace_back(path.assign(subdir).append(subdir.length() ? "/" : "").append(entry_name));
 			}
+			#ifndef DBP_STANDALONE
 			else if (ln == 23 && !subdir.length() && !force_midi_scan && !strcasecmp(entry_name, "DOSBoxPureMidiCache.txt"))
 			{
 				std::string content;
@@ -1450,7 +1441,7 @@ static std::vector<std::string>& DBP_ScanSystem(bool force_midi_scan)
 				{
 					if (*p >= ' ') continue;
 					if (p == pLine) { pLine++; continue; }
-					if ((p[-3]|0x21) == 's' || dynstr.size() & 1) // check ROM/rom/SF*/sf* extension, always add description from odd rows
+					if ((p[-3]|0x21) == 's' || (p[-3]|0x20) == 'b' || (dynstr.size() & 1)) // check ROM/rom/SF*/sf*/BIN/bin extension, always add description from odd rows
 						dynstr.emplace_back(pLine, p - pLine);
 					else
 						((p[-1]|0x20) == 'z' ? dbp_shellzips : dbp_osimages).emplace_back(pLine, p - pLine);
@@ -1461,10 +1452,12 @@ static std::vector<std::string>& DBP_ScanSystem(bool force_midi_scan)
 				subdirs.clear();
 				break;
 			}
+			#endif
 		}
 		vfs.iface->closedir(dir);
 	}
 
+	#ifndef DBP_STANDALONE
 	retro_time_t system_scan_time = (time_cb() - scan_start);
 	if (force_midi_scan || (system_scan_time > 2000000 && !dbp_system_cached))
 	{
@@ -1483,6 +1476,8 @@ static std::vector<std::string>& DBP_ScanSystem(bool force_midi_scan)
 		}
 		if (force_midi_scan) DBP_QueueEvent(DBPET_REFRESHSYSTEM, DBP_NO_PORT);
 	}
+	#endif
+
 	return dynstr;
 }
 
@@ -1496,11 +1491,16 @@ static std::vector<std::string>& DBP_ScanSystem(bool force_midi_scan)
 #include "Content/SettingsManager.h"
 void DBPS_SetMenuColorsFromTheme(const ThemeColors& t)
 {
-	DBP_BufferDrawing::BGCOL_SELECTION  = t.selection_bg;
-	DBP_BufferDrawing::BGCOL_SCROLL     = 0xFF164794; // scroll doesn't map to ThemeColors directly
-	DBP_BufferDrawing::BGCOL_MENU       = t.bg_panel;
-	DBP_BufferDrawing::BGCOL_HEADER     = t.title_bg;
-	DBP_BufferDrawing::BGCOL_STARTMENU  = t.bg_fullscreen;
+	// Upstream dosbox_pure_osd.h expects 0x00RRGGBB (alpha byte 0) on all
+	// translucent BGCOL_* colors so AlphaBlendFillRect applies dbp_alphablend_base
+	// (dosbox_pure_menu_transparency) when in-game and ORs 0xFF000000 only for
+	// fullscreen boot OSD. ThemeColors stores 0xFFRRGGBB for D2D, so strip alpha
+	// on translucent backgrounds (keep 0xFF on BGCOL_STARTMENU and text COL_*).
+	DBP_BufferDrawing::BGCOL_SELECTION  = t.selection_bg   & 0x00FFFFFFu;
+	DBP_BufferDrawing::BGCOL_SCROLL     = 0x00164794u; // scroll doesn't map to ThemeColors directly
+	DBP_BufferDrawing::BGCOL_MENU       = t.bg_panel       & 0x00FFFFFFu;
+	DBP_BufferDrawing::BGCOL_HEADER     = t.title_bg       & 0x00FFFFFFu;
+	DBP_BufferDrawing::BGCOL_STARTMENU  = t.bg_fullscreen  | 0xFF000000u;
 	DBP_BufferDrawing::COL_MENUTITLE    = t.text_title;
 	DBP_BufferDrawing::COL_CONTENT      = t.text_normal;
 	DBP_BufferDrawing::COL_LINEBOX      = t.frame;
@@ -1510,15 +1510,15 @@ void DBPS_SetMenuColorsFromTheme(const ThemeColors& t)
 	DBP_BufferDrawing::COL_WHITE        = t.col_white;
 	DBP_BufferDrawing::COL_WARN         = t.col_warn;
 	DBP_BufferDrawing::COL_HEADER       = t.text_title;
-	DBP_BufferDrawing::BGCOL_BTNOFF     = t.bg_btn_off;
-	DBP_BufferDrawing::BGCOL_BTNON      = t.bg_btn_on;
-	DBP_BufferDrawing::BGCOL_BTNHOVER   = t.bg_btn_hover;
+	DBP_BufferDrawing::BGCOL_BTNOFF     = t.bg_btn_off     & 0x00FFFFFFu;
+	DBP_BufferDrawing::BGCOL_BTNON      = t.bg_btn_on      & 0x00FFFFFFu;
+	DBP_BufferDrawing::BGCOL_BTNHOVER   = t.bg_btn_hover   & 0x00FFFFFFu;
 	DBP_BufferDrawing::COL_BTNTEXT      = t.col_btn_text;
-	DBP_BufferDrawing::BGCOL_KEY        = t.bg_key;
-	DBP_BufferDrawing::BGCOL_KEYHOVER   = t.bg_key_hover;
-	DBP_BufferDrawing::BGCOL_KEYPRESS   = t.bg_key_press;
-	DBP_BufferDrawing::BGCOL_KEYHELD    = t.bg_key_held;
-	DBP_BufferDrawing::BGCOL_KEYOUTLINE = t.bg_key_outline;
+	DBP_BufferDrawing::BGCOL_KEY        = t.bg_key         & 0x00FFFFFFu;
+	DBP_BufferDrawing::BGCOL_KEYHOVER   = t.bg_key_hover   & 0x00FFFFFFu;
+	DBP_BufferDrawing::BGCOL_KEYPRESS   = t.bg_key_press   & 0x00FFFFFFu;
+	DBP_BufferDrawing::BGCOL_KEYHELD    = t.bg_key_held    & 0x00FFFFFFu;
+	DBP_BufferDrawing::BGCOL_KEYOUTLINE = t.bg_key_outline & 0x00FFFFFFu;
 	DBP_BufferDrawing::COL_KEYTEXT      = t.col_key_text;
 }
 
@@ -1607,6 +1607,15 @@ static void DBP_ScaleNearest(const Bit32u* src, Bit32u sw, Bit32u sh, Bit32u* ds
 	}
 }
 
+// UWP: triple-buffer state for dbp_osdbuf[3], paired 1:1 with dbp_buffers[3].
+// retro_run() calls TCM_NEXT_FRAME before audio_batch_cb() and video_cb(), so
+// the DOSBox thread immediately starts writing the next frame's slot
+// ((buffer_active + 1) % 3) while video_cb() is copying buffer_active.
+// Writing to a single dbp_osdbuf[0] raced with video_cb() and made raw DOSBox
+// and PUREMENU tear/fight over each other on screen.
+static bool dbp_uwp_osd_slot_valid[3] = { false, false, false };
+static int  dbp_uwp_osd_last_slot = -1;
+
 // UWP: render the OSD (PUREMENU) at its fixed 640x480 design resolution instead
 // of the game resolution. The OSD drawing code mixes proportional layout with
 // fixed pixel constants (CW=8, l=30, w-319, GetThickness()=2 above 290px) that
@@ -1617,25 +1626,60 @@ static void DBP_ScaleNearest(const Bit32u* src, Bit32u sw, Bit32u sh, Bit32u* ds
 // ruin the menu fonts at low res (e.g. 320x240), so the frontend receives 640x480.
 static DBP_Buffer* DBP_RenderOSD(DBP_Buffer& buf)
 {
-	DBP_Buffer& osdbf = dbp_osdbuf[0];
+	const int slot = (int)(&buf - dbp_buffers);
+	if (slot < 0 || slot >= 3) return NULL;
+	DBP_Buffer& osdbf = dbp_osdbuf[slot];
 	if (!osdbf.video) osdbf.video = (Bit32u*)malloc(DBPS_OSD_WIDTH * DBPS_OSD_HEIGHT * 4);
 	if (!osdbf.video) return NULL;
-	DBP_ScaleNearest(buf.video, buf.width, buf.height, osdbf.video, DBPS_OSD_WIDTH, DBPS_OSD_HEIGHT);
+	// On fullscreen boot OSD (PUREMENU -BOOT), DBP_OnScreenDisplay::gfx fills the
+	// entire 640x480 canvas with BGCOL_STARTMENU, so scaling buf.video is unnecessary.
+	const bool fullscreen_osd_only = (DBP_FullscreenOSD && dbp_intercept_next == (const DBP_Interceptor*)&DBP_OSD && (dbp_map_osd != 'o' || !dbp_game_running));
+	if (!fullscreen_osd_only)
+	{
+		if (buf.video && buf.width && buf.height)
+			DBP_ScaleNearest(buf.video, buf.width, buf.height, osdbf.video, DBPS_OSD_WIDTH, DBPS_OSD_HEIGHT);
+		else
+			memset(osdbf.video, 0, DBPS_OSD_WIDTH * DBPS_OSD_HEIGHT * 4);
+	}
 	dbp_intercept_next->gfx(osdbf);
+	dbp_uwp_osd_slot_valid[slot] = true;
+	dbp_uwp_osd_last_slot = slot;
 	return &osdbf;
 }
 
 // UWP: returns the 640x480 OSD buffer to present when an OSD (PUREMENU) is up.
-// Uses the sticky dbp_uwp_osd_open flag in addition to the live intercept check
-// so a transient intercept drop (e.g. on an emulated video mode change) still
-// presents the last OSD composite instead of a raw game frame (menu flicker).
-static DBP_Buffer* DBP_GetOSDOutput()
+// Uses the slot paired with buf (captured before TCM_NEXT_FRAME) so the DOSBox
+// thread's next write to (slot + 1) % 3 never races with video_cb(). Uses the
+// sticky dbp_uwp_osd_open flag in addition to the live intercept check so a
+// transient intercept drop still presents the last OSD composite safely.
+static DBP_Buffer* DBP_GetOSDOutput(const DBP_Buffer& buf)
 {
+	const int slot = (int)(&buf - dbp_buffers);
+	const int next_slot = (slot >= 0 && slot < 3) ? ((slot + 1) % 3) : -1;
 	bool intercepted = (dbp_intercept_next && dbp_intercept_next->usegfx());
-	if ((intercepted || dbp_uwp_osd_open) && dbp_osdbuf[0].video)
+	if (!(intercepted || dbp_uwp_osd_open))
+		return NULL;
+	if (slot >= 0 && slot < 3 && dbp_uwp_osd_slot_valid[slot] && dbp_osdbuf[slot].video)
+		return &dbp_osdbuf[slot];
+	if (dbp_uwp_osd_last_slot >= 0 && dbp_uwp_osd_last_slot < 3 && dbp_osdbuf[dbp_uwp_osd_last_slot].video)
 	{
-		if (!intercepted) log_cb(RETRO_LOG_INFO, "[UWP] OSD sticky: intercept dropped, kept OSD buffer\n");
-		return &dbp_osdbuf[0];
+		// Sticky fallback: if the last valid OSD lives in next_slot, copy it
+		// into slot now (while the DOSBox thread is paused before TCM_NEXT_FRAME)
+		// so the upcoming GFX_EndUpdate cannot overwrite the buffer video_cb reads.
+		if (dbp_uwp_osd_last_slot == next_slot && slot >= 0 && slot < 3)
+		{
+			DBP_Buffer& dst = dbp_osdbuf[slot];
+			if (!dst.video) dst.video = (Bit32u*)malloc(DBPS_OSD_WIDTH * DBPS_OSD_HEIGHT * 4);
+			if (dst.video)
+			{
+				memcpy(dst.video, dbp_osdbuf[dbp_uwp_osd_last_slot].video, DBPS_OSD_WIDTH * DBPS_OSD_HEIGHT * 4);
+				dbp_uwp_osd_slot_valid[slot] = true;
+				dbp_uwp_osd_last_slot = slot;
+				return &dst;
+			}
+			return NULL;
+		}
+		return &dbp_osdbuf[dbp_uwp_osd_last_slot];
 	}
 	return NULL;
 }
@@ -1692,6 +1736,11 @@ void GFX_EndUpdate(const Bit16u *changedLines)
 			memset(buf.video, 0, buf.width * buf.height * 4);
 		DBP_RenderOSD(buf);
 		buf.border_color = 0xDEADBEEF; // force redraw
+	}
+	else
+	{
+		const int slot = (int)(&buf - dbp_buffers);
+		if (slot >= 0 && slot < 3) dbp_uwp_osd_slot_valid[slot] = false;
 	}
 
 	#ifndef DBP_ENABLE_FPS_COUNTERS
@@ -1951,7 +2000,7 @@ void GFX_Events()
 				#ifdef DBP_STANDALONE
 				if (dbp_mouse_input != 'p') DBPS_GetMouse(dbp_mouse_x, dbp_mouse_y, false);
 				#endif
-				float mx = e.val*dbp_mouse_speed*dbp_mouse_speed_x, my = e.val2*dbp_mouse_speed; // good for 320x200?
+				float mx = e.val*dbp_mouse_speed_x, my = e.val2*dbp_mouse_speed_y;
 				Mouse_CursorMoved(mx, my, (dbp_mouse_x+0x7fff)/(float)0xFFFE, (dbp_mouse_y+0x7fff)/(float)0xFFFE, (dbp_mouse_input != 'd'));
 				break;
 			}
@@ -2000,8 +2049,8 @@ void GFX_Events()
 			else if (mouse_speed_up) mx *= 2, my *= 2;
 			else if (mouse_speed_down) mx *= .5f, my *= .5f;
 
-			mx *= dbp_mouse_speed * dbp_mouse_speed_x;
-			my *= dbp_mouse_speed;
+			mx *= dbp_mouse_speed_x;
+			my *= dbp_mouse_speed_y;
 			Mouse_CursorMoved(mx, my, 0, 0, true);
 		}
 		#ifdef DBP_STANDALONE
@@ -2022,7 +2071,7 @@ void GFX_SetTitle(Bit32s cycles, int frameskip, bool paused)
 	bool was_game_running = dbp_game_running;
 	dbp_had_game_running |= (dbp_game_running = (strcmp(RunningProgram, "DOSBOX") && strcmp(RunningProgram, "PUREMENU")));
 	log_cb(RETRO_LOG_INFO, "[DOSBOX STATUS] Program: %s - Cycles: %d - Frameskip: %d - Paused: %d\n", RunningProgram, cycles, frameskip, paused);
-	if (was_game_running != dbp_game_running && DOSBox_Boot) dbp_refresh_memmaps = true;
+	if (was_game_running != dbp_game_running && (DOSBox_Boot || !strcmp(RunningProgram, "BOOT"))) dbp_refresh_memmaps = true;
 	if (cpu.pmode && CPU_CycleAutoAdjust && CPU_OldCycleMax == 3000 && CPU_CycleMax == 3000)
 	{
 		// Choose a reasonable base rate when switching to protected mode
@@ -2229,16 +2278,17 @@ static void set_variables(bool force_midi_scan = false)
 		if (((&dynstr[f].back())[-1]|0x20) == 'f') // .SF* extension soundfont
 			def.values[i++] = { dynstr[f].c_str(), dynstr[f+1].c_str() };
 	for (size_t f = 0; f != numfiles; f += 2)
-		if (((&dynstr[f].back())[-1]|0x20) != 'f') // .ROM extension munt rom
+		if (((&dynstr[f].back())[-1]|0x20) != 'f') // .ROM/.BIN extension MT32/SC55 ROM
 			def.values[i++] = { dynstr[f].c_str(), dynstr[f+1].c_str() };
 	#ifndef DBP_STANDALONE
 	def.values[i++] = { "frontend", "Frontend MIDI driver" };
-	#else
-	def.values[i++] = { "system", "System MIDI driver" };
-	#endif
 	def.values[i++] = { "disabled", "Disabled" };
 	if (dbp_system_cached)
 		def.values[i++] = { "scan", (!strcmp(DBP_Option::Get(DBP_Option::midi), "scan") ? "System directory scan finished" : "Scan System directory for soundfonts (open this menu again after)") };
+	#else
+	def.values[i++] = { "system", "System MIDI driver" };
+	def.values[i++] = { "disabled", "Disabled" };
+	#endif
 	def.values[i] = { 0, 0 };
 	def.default_value = def.values[0].value;
 
@@ -2306,7 +2356,11 @@ bool DBP_Option::Apply(Section& section, const char* var_name, const char* new_v
 	Property* prop = section.GetProp(var_name);
 	if (prop->IsFixed())
 	{
-		if (user_modified) retro_notify(0, RETRO_LOG_WARN, "Unable to change setting which was fixed with game configuration");
+		if (!user_modified) return false;
+		static Bit32u lastwarnframe;
+		if (dbp_framecount == lastwarnframe) return false;
+		lastwarnframe = dbp_framecount;
+		retro_notify(0, RETRO_LOG_WARN, "Unable to change setting which was fixed with game configuration");
 		return false;
 	}
 
@@ -2373,6 +2427,7 @@ static bool check_variables()
 	// Depending on this we call set_variables, which needs to be done before any DBP_Option::SetDisplay call
 	bool midi_changed = false;
 	const char* midi = DBP_Option::Get(DBP_Option::midi, &midi_changed);
+	#ifndef DBP_STANDALONE
 	if (dbp_system_cached)
 	{
 		if (!strcmp(midi, "scan"))
@@ -2387,6 +2442,7 @@ static bool check_variables()
 			dbp_system_scannable = true;
 		}
 	}
+	#endif
 
 	char buf[32];
 	unsigned options_ver = 0;
@@ -2429,7 +2485,7 @@ static bool check_variables()
 	visibility_changed |= DBP_Option::Apply(sec_dosbox, "machine", new_machine, false, true, machine_changed);
 	DBP_Option::GetAndApply(sec_dosbox, "vmemsize", DBP_Option::svgamem, false, true);
 	if (dbp_reboot_machine) dbp_reboot_machine = 0;
-	const char cur_mchar = (dbp_state == DBPSTATE_BOOT ? '\0' : (machine == MCH_VGA && svgaCard != SVGA_None) ? 's' : machine == MCH_CGA ? 'c' : machine == MCH_HERC ? 'h' : '\0'); // need only these 3
+	const char cur_mchar = *(const char*)sec_dosbox.GetProp("machine")->GetValue(); // query in case prop was fixed
 	const bool show_svga = (new_mchar == 's' || cur_mchar == 's'), show_cga = (new_mchar == 'c' || cur_mchar == 'c'), show_hercules = (new_mchar == 'h' || cur_mchar == 'h');
 	const char active_mchar = (dbp_state == DBPSTATE_BOOT ? new_mchar : cur_mchar);
 
@@ -2455,14 +2511,10 @@ static bool check_variables()
 	extern bool dbp_swapstereo;
 	dbp_swapstereo = (bool)control->GetProp("mixer", "swapstereo")->GetValue(); // to also get dosbox.conf override
 
-	extern float dbp_volume_sb, dbp_volume_midi, dbp_volume_adlib, dbp_volume_speaker, dbp_volume_cdrom, dbp_volume_other;
 	bool volumes_changed = false;
-	dbp_volume_sb      = (float)atof(DBP_Option::Get(DBP_Option::volume_sb,      &volumes_changed));
-	dbp_volume_midi    = (float)atof(DBP_Option::Get(DBP_Option::volume_midi,    &volumes_changed));
-	dbp_volume_adlib   = (float)atof(DBP_Option::Get(DBP_Option::volume_adlib,   &volumes_changed));
-	dbp_volume_speaker = (float)atof(DBP_Option::Get(DBP_Option::volume_speaker, &volumes_changed));
-	dbp_volume_cdrom   = (float)atof(DBP_Option::Get(DBP_Option::volume_cdrom,   &volumes_changed));
-	dbp_volume_other   = (float)atof(DBP_Option::Get(DBP_Option::volume_other,   &volumes_changed));
+	extern float dbp_volumes[6][2];
+	for (int i = DBP_Option::volume_sb; i <= DBP_Option::volume_other; i++)
+		dbp_volumes[i-DBP_Option::volume_sb][0] = (float)atof(DBP_Option::Get((DBP_Option::Index)i, &volumes_changed)) - 1.0f;
 	if (volumes_changed) { extern void DBP_MIXER_ApplyVolumes(); DBP_MIXER_ApplyVolumes(); }
 
 	if (dbp_state == DBPSTATE_BOOT)
@@ -2550,19 +2602,20 @@ static bool check_variables()
 	DBP_Option::SetDisplay(DBP_Option::cga, show_cga);
 	if (active_mchar == 'c')
 	{
-		const char* cga = DBP_Option::Get(DBP_Option::cga);
-		bool cga_new_model = false;
-		const char* cga_mode = NULL;
-		if (!memcmp(cga, "early_", 6)) { cga_new_model = false; cga_mode = cga + 6; }
-		if (!memcmp(cga, "late_",  5)) { cga_new_model = true;  cga_mode = cga + 5; }
-		DBP_CGA_SetModelAndComposite(cga_new_model, (!cga_mode || cga_mode[0] == 'a' ? 0 : ((cga_mode[0] == 'o' && cga_mode[1] == 'n') ? 1 : 2)));
+		bool cga_new_model = false, cga_changed = false;
+		const char* cga = DBP_Option::Get(DBP_Option::cga, &cga_changed);
+		if      (!memcmp(cga, "early_", 6)) { cga_new_model = false; cga += 6; }
+		else if (!memcmp(cga, "late_",  5)) { cga_new_model = true;  cga += 5; }
+		DBP_Option::Apply(sec_render, "cga_newmodel", (cga_new_model ? "true" : "false"), false, false, cga_changed);
+		DBP_Option::Apply(sec_render, "cga_composite", (!cga || cga[0] == 'a' ? "0" : ((cga[0] == 'o' && cga[1] == 'n') ? "1" : "2")), false, false, cga_changed);
 	}
 
 	DBP_Option::SetDisplay(DBP_Option::hercules, show_hercules);
 	if (active_mchar == 'h')
 	{
-		const char herc_mode = DBP_Option::Get(DBP_Option::hercules)[0];
-		DBP_Hercules_SetPalette(herc_mode == 'a' ? 1 : (herc_mode == 'g' ? 2 : 0));
+		bool herc_changed = false;
+		const char herc_mode = DBP_Option::Get(DBP_Option::hercules, &herc_changed)[0];
+		DBP_Option::Apply(sec_render, "hercules_palette", (herc_mode == 'a' ? "1" : (herc_mode == 'g' ? "2" : "0")), false, false, herc_changed);
 	}
 
 	const char* dbp_aspectratio = DBP_Option::Get(DBP_Option::aspect_correction);
@@ -2663,7 +2716,7 @@ static void init_dosbox_parse_drives()
 				if (size < 163840 || ((size % 512) && (size % 2352))) isFS = false; // validate generic image (disk or cd)
 				else if (size < 2949120) // validate floppy images
 				{
-					for (Bit32u i = 0, dgsz;; i++) if ((dgsz = DiskGeometryList[i].ksize * 1024) == size || dgsz + 1024 == size) goto img_is_fs;
+					for (Bit32u i = 0, dgsz = 1; dgsz; i++) if ((dgsz = DiskGeometryList[i].ksize * 1024) == size || dgsz + 1024 == size) goto img_is_fs;
 					isFS = false;
 					img_is_fs:;
 				}
@@ -2780,11 +2833,13 @@ static void init_dosbox(bool forcemenu = false, bool reinit = false, const std::
 		dbp_serializesize = 0;
 		dbp_audio_remain = 0;
 		dbp_uwp_osd_open = false; // UWP: menu state is reset with the machine
+		dbp_uwp_osd_slot_valid[0] = dbp_uwp_osd_slot_valid[1] = dbp_uwp_osd_slot_valid[2] = false;
+		dbp_uwp_osd_last_slot = -1;
 		DBP_SetIntercept(NULL);
 		for (size_t i = dbp_images.size(); i--;)
 		{
 			DBP_Image& img = dbp_images[i];
-			if (!dbp_wasloaded || img.imgmount) dbp_images.erase(dbp_images.begin() + i);
+			if (!dbp_wasloaded || img.tmpmount) dbp_images.erase(dbp_images.begin() + i);
 			else { img.remount = img.mounted; img.mounted = false; }
 		}
 	}
@@ -2800,7 +2855,7 @@ static void init_dosbox(bool forcemenu = false, bool reinit = false, const std::
 	const int path_extlen = (path ? (int)((path_fragment ? path_fragment : path + dbp_content_path.length()) - path_ext) : 0);
 	const bool newcontent = !dbp_wasloaded, force_puremenu = forcemenu || (dbp_biosreboot && dbp_wasloaded);
 	if (newcontent) dbp_biosreboot = dbp_reboot_set64mem = false; // ignore this when switching content
-	if (newcontent && !reinit) dbp_auto_mapping = NULL; // re-acquire when switching content
+	if (newcontent && !reinit) { dbp_auto_mapping = NULL; dbp_content_year = 0; } // re-acquire when switching content
 
 	// Loading a .conf file behaves like regular DOSBox (no union drive mounting, save file, start menu, etc.)
 	dbp_skip_c_mount = (path_extlen == 4 && !strncasecmp(path_ext, "conf", 4));
@@ -2826,7 +2881,7 @@ static void init_dosbox(bool forcemenu = false, bool reinit = false, const std::
 
 	if (!dbp_skip_c_mount)
 	{
-		dbp_legacy_save = false;
+		dbp_legacy_save = dbp_save_name = false;
 		std::string save_file = DBP_GetSaveFile(SFT_GAMESAVE); // this can set dbp_legacy_save to true, needed by DBP_Mount
 		DOS_Drive* union_underlay = (path ? DBP_Mount(0, false, 0, path) : NULL);
 
@@ -2898,14 +2953,17 @@ static void init_dosbox(bool forcemenu = false, bool reinit = false, const std::
 				return init_dosbox(forcemenu, true, &confcontent);
 		}
 
-		// Try to load either DOSBOX.SF2 or a pair of MT32_CONTROL.ROM/MT32_PCM.ROM from the mounted C: drive and use as fixed midi config
+		// Try to load either DOSBOX.SF2 or a pair of MT32_CONTROL.ROM/MT32_PCM.ROM or SC55 ROM1.BIN from the mounted C: drive and use as fixed midi config
 		const char* mountedMidi;
-		if (drive_c->FileExists((mountedMidi = "$C:\\DOSBOX.SF2")+4) || (drive_c->FileExists(("$C:\\MT32_PCM.ROM")+4) && (drive_c->FileExists((mountedMidi = "$C:\\MT32TROL.ROM")+4) || drive_c->FileExists((mountedMidi = "$C:\\MT32_C~1.ROM")+4))))
+		if (drive_c->FileExists((mountedMidi = "$C:\\DOSBOX.SF2")+4) || (drive_c->FileExists(("$C:\\MT32_PCM.ROM")+4) && (drive_c->FileExists((mountedMidi = "$C:\\MT32TROL.ROM")+4) || drive_c->FileExists((mountedMidi = "$C:\\MT32_C~1.ROM")+4))) || drive_c->FileExists((mountedMidi = "$C:\\ROM1.BIN")+4))
 		{
 			Section* sec = control->GetSection("midi");
-			Property* prop = sec->GetProp("midiconfig");
 			sec->ExecuteDestroy(false);
+			Property* prop = sec->GetProp("midiconfig");
 			prop->SetValue(mountedMidi);
+			prop->MarkFixed();
+			prop = sec->GetProp("mpu401");
+			prop->SetValue("intelligent");
 			prop->MarkFixed();
 			sec->ExecuteInit(false);
 		}
@@ -2913,9 +2971,6 @@ static void init_dosbox(bool forcemenu = false, bool reinit = false, const std::
 
 	// Always start network again when it has been used once (or maybe we're restarting to start it up the first time)
 	if (dbp_use_network) { dbp_use_network = false; DBP_EnableNetwork(); }
-
-	// Joysticks are refreshed after control modifications but needs to be done here also to happen on core restart
-	DBP_PadMapping::RefreshDosJoysticks();
 
 	// Always switch to the C: drive directly (for puremenu, to run DOSBOX.BAT and to run the autoexec of the dosbox conf)
 	// For DBP we modified init_line to always run Z:\AUTOEXEC.BAT and not just any AUTOEXEC.BAT of the current drive/directory
@@ -2962,7 +3017,7 @@ static void init_dosbox(bool forcemenu = false, bool reinit = false, const std::
 		return 0;
 	}};
 
-	if (newcontent) DBP_PadMapping::SetInputDescriptors(true);
+	DBP_PadMapping::SetInputDescriptors(true);
 
 	// Start DOSBox thread
 	dbp_frame_pending = true;
@@ -2971,7 +3026,13 @@ static void init_dosbox(bool forcemenu = false, bool reinit = false, const std::
 }
 
 // This is called on the main thread
-void DBP_ForceReset(bool forcemenu) { init_dosbox(forcemenu); } 
+void DBP_ForceReset(bool forcemenu)
+{
+	#ifdef DBP_STANDALONE
+	if (dbp_wasloaded) DBPS_OnReset();
+	#endif
+	init_dosbox(forcemenu);
+}
 
 void retro_init(void) //#3
 {
@@ -3677,7 +3738,7 @@ void retro_run(void)
 			audio_batch_cb(aud.audio, numEmptySamples);
 			if (dbp_opengl_draw)
 				dbp_opengl_draw(buf);
-			else if (DBP_Buffer* osdo = DBP_GetOSDOutput())
+			else if (DBP_Buffer* osdo = DBP_GetOSDOutput(buf))
 				video_cb(osdo->video, osdo->width, osdo->height, osdo->width * 4);
 			else
 				video_cb(buf.video, buf.width, buf.height, buf.width * 4);
@@ -3727,7 +3788,7 @@ void retro_run(void)
 	else
 		numSamples = (av_info.timing.sample_rate / dbp_throttle.rate) + dbp_audio_remain;
 	if (fpsboost > 1) numSamples /= (fpsboost*.9); // Without *.9 audio can end up skipping
-	if (numSamples && haveSamples && dbp_audio_remain != -1) // stretch on underrun (allows frontend to catch up with the emulation)
+	if (haveSamples && numSamples >= 1.0 && dbp_audio_remain != -1) // stretch on underrun (allows frontend to catch up with the emulation)
 	{
 		mixSamples = (numSamples > haveSamples ? haveSamples : (Bit32u)numSamples);
 		dbp_audio_remain = ((numSamples <= mixSamples || numSamples > haveSamples) ? 0.0 : (numSamples - mixSamples));
@@ -3740,7 +3801,7 @@ void retro_run(void)
 
 	// UWP: while an OSD (PUREMENU) is up, present the fixed 640x480 composited
 	// buffer from GFX_EndUpdate (DBP_RenderOSD) rather than the game-sized buffer.
-	DBP_Buffer* osdo = DBP_GetOSDOutput();
+	DBP_Buffer* osdo = DBP_GetOSDOutput(buf);
 	if (osdo) { view_width = osdo->width; view_height = osdo->height; }
 
 	if (dbp_opengl_draw && voodoo_ogl_mainthread()) { view_width *= voodoo_ogl_scale; view_height *= voodoo_ogl_scale; }
@@ -3950,10 +4011,68 @@ wchar_t* AllocUTF8ToUTF16(const char *str)
 #ifndef S_ISDIR
 #define S_ISDIR(m) (((m)&S_IFMT)==S_IFDIR)
 #endif
+#elif !defined(DBP_STANDALONE) && (defined(__ANDROID__) || defined(__BIONIC__) || defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__) || defined(__GLIBC__))
+#define DBP_USE_VFSIO
+struct VFSIO
+{
+	static retro_vfs_interface* vfsi;
+	#if defined(__ANDROID__) || defined(__BIONIC__) || defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__) // bionic is the name of Android's C library
+	static int Read(void* c, char* buf, int size)        { return (int)vfsi->read((retro_vfs_file_handle*)c, buf, (uint64_t)size); }
+	static int Write(void* c, const char* buf, int size) { return (int)vfsi->write((retro_vfs_file_handle*)c, buf, (uint64_t)size); }
+	static fpos_t Seek(void* c, fpos_t off, int whence) // handles both seek and tell
+	{
+		// Android: Building against API >= 24 with -D_FILE_OFFSET_BITS=64 in the global CFLAGS would transparently enable support for files larger than 2GB even on 32-bit hardware (for both VFSIO and STDIO)
+		static_assert(sizeof(fpos_t) == sizeof(off_t), "Our fseek_wrap uses fseeko with off_t, it is assumed that off_t and fpos_t are of equal size where funopen is available");
+		const int vfsseekpos = (whence == SEEK_SET) ? RETRO_VFS_SEEK_POSITION_START : (whence == SEEK_CUR) ? RETRO_VFS_SEEK_POSITION_CURRENT : RETRO_VFS_SEEK_POSITION_END;
+		const int64_t res = (!off && whence == SEEK_CUR) ? (int64_t)0 : vfsi->seek((retro_vfs_file_handle*)c, (int64_t)off, vfsseekpos);
+		return (fpos_t)(res ? res : vfsi->tell((retro_vfs_file_handle*)c)); // handle wrapped tell and front-ends where seek returns the position
+	}
+	#else
+	static ssize_t Read(void* c, char* buf, size_t size)        { return (ssize_t)vfsi->read((retro_vfs_file_handle*)c, buf, (uint64_t)size); }
+	static ssize_t Write(void* c, const char* buf, size_t size) { return (ssize_t)vfsi->write((retro_vfs_file_handle*)c, buf, (uint64_t)size); }
+	static int Seek(void* c, off64_t* off, int whence) // handles both seek and tell
+	{
+		const int vfsseekpos = (whence == SEEK_SET) ? RETRO_VFS_SEEK_POSITION_START : (whence == SEEK_CUR) ? RETRO_VFS_SEEK_POSITION_CURRENT : RETRO_VFS_SEEK_POSITION_END;
+		const int64_t res = (!*off && whence == SEEK_CUR) ? (int64_t)0 : vfsi->seek((retro_vfs_file_handle*)c, (int64_t)*off, vfsseekpos);
+		return ((*off = (off64_t)(res ? res : vfsi->tell((retro_vfs_file_handle*)c))) < 0 ? -1 : 0); // handle wrapped tell and front-ends where seek returns the position
+	}
+	#endif
+	static int Close(void* c) { return vfsi->close((retro_vfs_file_handle*)c); }
+	static FILE* Open(const char* path, const char* mode)
+	{
+		if (!vfsi) { retro_vfs_interface_info vfs = { 1, NULL }; if (!environ_cb || !environ_cb(RETRO_ENVIRONMENT_GET_VFS_INTERFACE, &vfs) || !vfs.iface) { return NULL; } vfsi = vfs.iface; }
+		const bool ma = !!strchr(mode, 'a'), mw = !!strchr(mode, 'w'), mplus = !!strchr(mode, '+'); // Map "a" to RWU, "r+" to RWU, "r" to R, "w+" to RW and "w" to W
+		const unsigned vfsmode = ma ? (RETRO_VFS_FILE_ACCESS_READ_WRITE | RETRO_VFS_FILE_ACCESS_UPDATE_EXISTING) : mw ? (mplus ? RETRO_VFS_FILE_ACCESS_READ_WRITE : RETRO_VFS_FILE_ACCESS_WRITE) : mplus ? (RETRO_VFS_FILE_ACCESS_READ_WRITE | RETRO_VFS_FILE_ACCESS_UPDATE_EXISTING) : RETRO_VFS_FILE_ACCESS_READ;
+		retro_vfs_file_handle* fh = vfsi->open(path, vfsmode, RETRO_VFS_FILE_ACCESS_HINT_NONE);
+		if (ma && fh) vfsi->seek(fh, 0, RETRO_VFS_SEEK_POSITION_END); // for append, place write cursor at end
+		else if (ma) fh = vfsi->open(path, RETRO_VFS_FILE_ACCESS_WRITE, RETRO_VFS_FILE_ACCESS_HINT_NONE); // append try open new file
+		if (!fh) return NULL;
+		#if defined(__ANDROID__) || defined(__BIONIC__) || defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__) // bionic is the name of Android's C library
+		FILE *f = funopen(fh, Read, Write, Seek, Close);
+		#else
+		static const cookie_io_functions_t cookiefuncs = { Read, Write, Seek, Close };
+		FILE* f = fopencookie(fh, mode, cookiefuncs);
+		#endif
+		if (!f) vfsi->close(fh);
+		return f;
+	}
+	static bool Exists(const char* path, bool* out_is_dir)
+	{
+		if (!vfsi) { retro_vfs_interface_info vfs = { 1, NULL }; if (!environ_cb || !environ_cb(RETRO_ENVIRONMENT_GET_VFS_INTERFACE, &vfs) || !vfs.iface) { return false; } vfsi = vfs.iface; }
+		if (retro_vfs_file_handle* fh = vfsi->open(path, RETRO_VFS_FILE_ACCESS_READ, RETRO_VFS_FILE_ACCESS_HINT_NONE)) { vfsi->close(fh); if (out_is_dir) *out_is_dir = false; return true; }
+		if (retro_vfs_dir_handle *dh = vfsi->opendir(path, false)) { vfsi->closedir(dh); if (out_is_dir) *out_is_dir = true; return true; }
+		return false;
+	}
+	static inline bool Use(const char* p) { if (*p == '/') { return false; } while (*(p++)) { if (*p == '/') { return (p[-1] == ':' && p[1] == '/'); } } return false; }
+};
+retro_vfs_interface* VFSIO::vfsi;
 #endif
 
 FILE* fopen_wrap(const char* path, const char* mode)
 {
+	#ifdef DBP_USE_VFSIO
+	if (VFSIO::Use(path)) return VFSIO::Open(path, mode);
+	#endif
 #ifdef WIN32
 	// Use CreateFile2FromAppW for broadFileSystemAccess on UWP Xbox.
 	// Standard _wfopen / fopen may fail even with runFullTrust on Xbox device.
@@ -4001,6 +4120,9 @@ FILE* fopen_wrap(const char* path, const char* mode)
 
 static bool exists_utf8(const char* path, bool* out_is_dir)
 {
+	#ifdef DBP_USE_VFSIO
+	if (VFSIO::Use(path)) return VFSIO::Exists(path, out_is_dir); // handle Android storage access framework
+	#endif
 	#ifdef WIN32
 	// UWP: use GetFileAttributesExFromAppW (broadFileSystemAccess compatible)
 	// instead of stat/_wstat64i32 which use CRT Win32 APIs blocked on Xbox sandbox.
@@ -4194,4 +4316,49 @@ unsigned DBP_Build_GL_Program(int vertex_shader_srcs_count, const char** vertex_
 extern "C" int DBPS_GetCyclesMax()
 {
 	return (int)CPU_CycleMax;
+}
+
+struct DBPS_CoreTelemetry
+{
+	int      cycles_max;
+	int      cycle_auto_adjust;
+	int      pmode;
+	int      frameskip_max;
+	int      vga_mode;
+	unsigned src_width;
+	unsigned src_height;
+	double   src_fps;
+	unsigned framecount;
+	int      game_running;
+	int      osd_active;
+	int      throttle_mode;
+	float    throttle_rate;
+	char     running_program[32];
+	char     cpu_decoder[32];
+};
+
+extern const char* RunningProgram;
+extern const char* DBP_CPU_GetDecoderName();
+
+extern "C" void DBPS_GetCoreTelemetry(DBPS_CoreTelemetry* out)
+{
+	if (!out) return;
+	memset(out, 0, sizeof(*out));
+	out->cycles_max        = (int)CPU_CycleMax;
+	out->cycle_auto_adjust = CPU_CycleAutoAdjust ? 1 : 0;
+	out->pmode             = cpu.pmode ? 1 : 0;
+	out->frameskip_max     = (int)render.frameskip.max;
+	out->vga_mode          = (int)vga.mode;
+	out->src_width         = (unsigned)render.src.width;
+	out->src_height        = (unsigned)render.src.height;
+	out->src_fps           = (double)render.src.fps;
+	out->framecount        = (unsigned)dbp_framecount;
+	out->game_running      = dbp_game_running ? 1 : 0;
+	out->osd_active        = g_dbp_osd_active ? 1 : 0;
+	out->throttle_mode     = (int)dbp_throttle.mode;
+	out->throttle_rate     = dbp_throttle.rate;
+	const char* prog = RunningProgram ? RunningProgram : "";
+	strncpy(out->running_program, prog, sizeof(out->running_program) - 1);
+	const char* dec = DBP_CPU_GetDecoderName();
+	if (dec) strncpy(out->cpu_decoder, dec, sizeof(out->cpu_decoder) - 1);
 }

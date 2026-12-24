@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <cstddef>
 #include <mutex>
@@ -15,41 +16,26 @@ namespace dosbox_uwp
     // voice starts at init, OnBufferEnd decrements the submitted counter
     // and signals the event.
     //
-    // The ring is a pure FOLLOWING buffer, NOT the frame clock. RetroArch's
-    // runloop is single-threaded: Present(vsync) blocks the loop at the
-    // display rate, GET_THROTTLE_STATE reports that rate, and the core
-    // generates exactly sample_rate/rate samples per frame — matching the
-    // 48 kHz device, so the ring stays balanced and Write() almost never
-    // blocks. Our emulation thread reproduces that cadence with a QPC timer
-    // (PaceFrame in RetroCore.cpp) at the same self-consistent rate, so the
-    // ring only absorbs drift/jitter. Blocking Write() here is a safety
-    // valve for rare overrun, not the pacer.
+    // The ring is a pure FOLLOWING buffer, NOT the frame clock. Our emulation
+    // thread paces frames with a QPC accumulator (PaceFrame in RetroCore.cpp)
+    // plus gentle ±0.5% dynamic rate control that centers the ring around
+    // TARGET_FRAMES (~32ms) to absorb QPC-vs-DAC clock drift without ever
+    // hitting the blocking ceiling or starving into underrun.
     //
-    // Sub-buffer granularity is LATENCY_MS each; the ring totals
-    // MAX_BUFFERS * LATENCY_MS = 48ms of audio. RetroArch xaudio.c sizes the
-    // ring to the driver latency itself (xa_init: bufsize = latency*rate/1000,
-    // then split into MAX_BUFFERS=16 sub-buffers), so its total ring is the
-    // ~64ms default, NOT 1.024s. Our port originally mistook 64ms for the
-    // sub-buffer and queued ~960ms steady-state — the perceived latency. The
-    // QPC pacer is the frame clock, so the ring only needs to absorb drift.
-    // 48ms (4x12ms) is the stability floor on Xbox: CPU-bound games (Screamer
-    // RunFrame ~15.9ms vs 16.7ms slot) stall on occasional 2-frame spikes;
-    // tolerance = queued@block = 3*LATENCY. 24ms tolerance (4x8ms) cracked
-    // (under=7-8/s), 48ms tolerance (4x16ms) was clean (under=0/s); 36ms is
-    // the middle ground. Write() submits a sub-buffer as soon as it fills,
-    // even when the input is exhausted (RetroArch xa_write parity), so a full
-    // staging buffer is never deferred to the next retro_run. Blocking happens
-    // at MAX_BUFFERS-1 queued (steady-state ~36-48ms). Wait in SubmitFullBuffer
-    // is bounded by WRITE_TIMEOUT (XAUDIO_TIMEOUT parity) then drops the rest.
+    // Ring geometry: 8 x 8ms = 64ms total (7 x 8ms = 56ms usable before
+    // SubmitFullBuffer blocks). Midpoint target = 4 x 8ms = 32ms (~24ms
+    // headroom before blocking, ~32ms cushion before underrun).
     class XAudio2Output
     {
     public:
-        static const int MAX_BUFFERS = 4;
+        static const int MAX_BUFFERS = 8;
         static const int MAX_BUFFERS_MASK = MAX_BUFFERS - 1;
         static const uint32_t SAMPLE_RATE = 48000;
-        static const uint32_t LATENCY_MS = 12;
-        static const uint32_t SUBBUF_FRAMES = (LATENCY_MS * SAMPLE_RATE) / 1000; // 576
+        static const uint32_t LATENCY_MS = 8;
+        static const uint32_t SUBBUF_FRAMES = (LATENCY_MS * SAMPLE_RATE) / 1000; // 384
         static const uint32_t SUBBUF_BYTES = SUBBUF_FRAMES * 4; // stereo int16
+        static const uint32_t TARGET_FRAMES = 4 * SUBBUF_FRAMES; // 1536 (32ms midpoint)
+        static const uint32_t LOW_WATER_FRAMES = 3 * SUBBUF_FRAMES; // 1152 (24ms refill threshold)
         static const DWORD WRITE_TIMEOUT = 256; // ms, mirrors XAUDIO_TIMEOUT
 
         XAudio2Output();
@@ -74,6 +60,7 @@ namespace dosbox_uwp
         long long GetTotalConsumed() { return InterlockedCompareExchange64(&m_totalConsumed, 0, 0); }
         long GetUnderruns() { return InterlockedCompareExchange(&m_underruns, 0, 0); }
         long GetOverruns() { return InterlockedCompareExchange(&m_overruns, 0, 0); }
+        void ResetHealthCounters();
 
         // Called by the XAudio2 engine thread (OnBufferEnd).
         void OnBufferEnded();
@@ -91,13 +78,14 @@ namespace dosbox_uwp
         bool m_started;
 
         // Serializes producer (emulation thread Write) vs UI thread
-        // (Flush/Stop/Start/GetQueuedFrames). The engine-thread callback
-        // (OnBufferEnded) only uses interlocked ops + SetEvent — no lock.
+        // (Flush/Stop/Start). The engine-thread callback (OnBufferEnded) and
+        // lock-free GetQueuedFrames() only read/write atomics.
         std::mutex m_mutex;
 
-        // Producer-only (emulator thread).
+        // Producer-only (emulator thread) except m_bufptr read atomically by
+        // GetQueuedFrames() for zero-lock telemetry and DRC feedback.
         uint8_t* m_buf;            // SUBBUF_BYTES * MAX_BUFFERS
-        unsigned m_bufptr;         // bytes filled into current sub-buffer
+        std::atomic<unsigned> m_bufptr; // bytes filled into current sub-buffer
         unsigned m_writeBuffer;    // index of sub-buffer being filled
 
         // Touched by the XAudio2 engine thread (OnBufferEnd): decrements
@@ -106,11 +94,10 @@ namespace dosbox_uwp
         volatile long m_buffers;   // sub-buffers submitted, not yet ended
         long long m_totalConsumed;
 
-        // Health counters for the 1Hz [HEALTH] diagnostic (monotonic since
-        // Initialize/Flush). m_underruns: device starved (ring empty while
-        // playback had already consumed data). m_overruns: Write timed out in
-        // SubmitFullBuffer and dropped audio. Both Interlocked, read from the
-        // UI thread.
+        // Health counters for diagnostics (monotonic since Initialize/Flush/Reset).
+        // m_underruns: device starved (ring empty while playback had already
+        // consumed data). m_overruns: Write timed out in SubmitFullBuffer and
+        // dropped audio. Both Interlocked, read from the UI/probe thread.
         volatile long m_underruns;
         volatile long m_overruns;
     };

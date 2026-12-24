@@ -98,6 +98,27 @@ std::atomic<int> RetroCore::s_readSlot{ -1 };
 // stale published frames ("moves forward, then returns" blink).
 static std::atomic<uint64_t> s_lastPresentedSeq{ 0 };
 
+// Lock-free emulation perf ring (written on emulation thread, read by ProbeServer).
+static RetroCore::EmuFrameSample s_perfRing[RetroCore::PERF_HISTORY_SIZE] = {};
+static std::atomic<uint64_t> s_perfWriteIdx{ 0 };
+static std::atomic<uint64_t> s_paceBehindCount{ 0 };
+static std::atomic<uint64_t> s_videoDroppedFrames{ 0 };
+static std::atomic<double>   s_emuFpsMeasured{ 0.0 };
+static float   s_curFrameRunMs = 0.0f;
+static float   s_curFrameAudioMs = 0.0f;
+static float   s_curFrameVideoMs = 0.0f;
+static uint32_t s_curFrameAudioFrames = 0;
+static uint8_t s_curFrameDropped = 0;
+static std::atomic<bool> s_resetPacer{ true };
+static LARGE_INTEGER s_qpcFreqCore = {};
+
+static double QpcToMs(LONGLONG delta)
+{
+    if (s_qpcFreqCore.QuadPart == 0)
+        QueryPerformanceFrequency(&s_qpcFreqCore);
+    return (double)delta * 1000.0 / (double)s_qpcFreqCore.QuadPart;
+}
+
 std::atomic<bool> RetroCore::s_vsyncEnabled{ false };
 std::atomic<float> RetroCore::s_displayRefreshRate{ 60.0f };
 XAudio2Output* RetroCore::s_audioOutput = nullptr;
@@ -175,50 +196,92 @@ bool RetroCore::InitCore()
 // (CREATE_WAITABLE_TIMER_HIGH_RESOLUTION) because timeBeginPeriod() is not
 // available to UWP apps and plain Sleep() granularity is ~15.6ms — too
 // coarse for 60/70Hz pacing.
-void RetroCore::PaceFrame()
+float RetroCore::PaceFrame(bool& outBehind)
 {
+    outBehind = false;
     static HANDLE s_timer = [] {
         return CreateWaitableTimerExW(nullptr, nullptr,
             CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     }();
     static LARGE_INTEGER s_freq{};
-    static LARGE_INTEGER s_next{};
+    static double s_nextTick = 0.0;
     static bool s_inited = false;
 
     double rate = s_targetFps.load();
     if (!(rate > 1.0))
         rate = 60.0;
 
-    if (!s_inited)
-    {
-        QueryPerformanceFrequency(&s_freq);
-        QueryPerformanceCounter(&s_next);
-        s_inited = true;
-        return; // first call starts the cadence now (no delay at load)
-    }
-
-    LARGE_INTEGER period;
-    period.QuadPart = (LONGLONG)(s_freq.QuadPart / rate);
-    s_next.QuadPart += period.QuadPart;
-
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
-    if (s_next.QuadPart <= now.QuadPart)
+
+    if (!s_inited || s_resetPacer.exchange(false, std::memory_order_relaxed))
     {
-        // Behind schedule (heavy frame): restart the cadence, no wait.
-        s_next.QuadPart = now.QuadPart + period.QuadPart;
-        return;
+        if (!s_inited)
+        {
+            QueryPerformanceFrequency(&s_freq);
+            s_inited = true;
+        }
+        s_nextTick = (double)now.QuadPart;
+        return 0.0f; // start/restart cadence now (no delay on load/resume)
     }
 
-    long long waitUs = (s_next.QuadPart - now.QuadPart) * 1000000LL / s_freq.QuadPart;
+    // Dynamic rate control (RetroArch-style closed-loop ring centering):
+    // Keeps XAudio2 ring centered around TARGET_FRAMES (~32ms) so QPC-vs-DAC
+    // clock drift never pins the ring against the blocking ceiling and startup
+    // or post-stall recovery refills the ring in 1-2 frames without starving.
+    double periodScale = 1.0;
+    if (s_curFrameAudioFrames >= 256 && s_audioOutput &&
+        s_audioOutput->IsReady() && s_audioOutput->IsStarted())
+    {
+        uint32_t queued = s_audioOutput->GetQueuedFrames();
+        if (queued < XAudio2Output::LOW_WATER_FRAMES)
+        {
+            // Fast-refill cushion (2x cadence for 1-2 frames) right after
+            // cold start, Flush(), or a loading stall so sub-buffers don't
+            // drain to 0 before the next frame arrives.
+            periodScale = 0.5;
+        }
+        else
+        {
+            double target = (double)XAudio2Output::TARGET_FRAMES;
+            double err = ((double)queued - target) / target;
+            if (err > 1.0) err = 1.0;
+            else if (err < -1.0) err = -1.0;
+            // Max ±0.5% period nudge: imperceptible, zero pitch shift, locks
+            // QPC pacing onto the exact hardware 48kHz DAC clock.
+            periodScale = 1.0 + err * 0.005;
+        }
+    }
+
+    double period = ((double)s_freq.QuadPart / rate) * periodScale;
+    s_nextTick += period;
+
+    if (s_nextTick <= (double)now.QuadPart)
+    {
+        // Behind schedule (heavy frame): anchor cadence to now (NOT now+period,
+        // because the next frame's PaceFrame adds period — adding it here too
+        // caused a double-period sleep that starved the audio ring).
+        s_nextTick = (double)now.QuadPart;
+        outBehind = true;
+        s_paceBehindCount.fetch_add(1, std::memory_order_relaxed);
+        return 0.0f;
+    }
+
+    long long waitUs = (long long)((s_nextTick - (double)now.QuadPart) * 1000000.0 / (double)s_freq.QuadPart);
     if (waitUs <= 0 || !s_timer)
-        return;
+        return 0.0f;
 
     // Negative 100ns units = relative wait from now.
     LARGE_INTEGER due;
     due.QuadPart = -waitUs * 10;
     if (SetWaitableTimer(s_timer, &due, 0, nullptr, nullptr, FALSE))
+    {
         WaitForSingleObject(s_timer, INFINITE);
+        LARGE_INTEGER after;
+        QueryPerformanceCounter(&after);
+        return (float)((double)(after.QuadPart - now.QuadPart) * 1000.0 / (double)s_freq.QuadPart);
+    }
+    return 0.0f;
 }
 
 void RetroCore::EmulationThreadMain()
@@ -262,7 +325,18 @@ void RetroCore::EmulationThreadMain()
                     // RetroArch-style frame pacing after the frame, before the
                     // next retro_run. The audio ring is now a follower — this
                     // QPC timer IS the frame clock.
-                    PaceFrame();
+                    bool behind = false;
+                    float waitMs = PaceFrame(behind);
+
+                    uint64_t idx = s_perfWriteIdx.load(std::memory_order_relaxed);
+                    auto& sample = s_perfRing[idx % PERF_HISTORY_SIZE];
+                    sample.run_ms = s_curFrameRunMs;
+                    sample.audio_ms = s_curFrameAudioMs;
+                    sample.video_ms = s_curFrameVideoMs;
+                    sample.pace_wait_ms = waitMs;
+                    sample.behind = behind ? 1 : 0;
+                    sample.dropped = s_curFrameDropped;
+                    s_perfWriteIdx.store(idx + 1, std::memory_order_release);
                 }
             }
         }
@@ -370,7 +444,7 @@ void RetroCore::Shutdown()
 }
 
 void RetroCore::Pause()  { s_paused.store(true); }
-void RetroCore::Resume() { s_paused.store(false); }
+void RetroCore::Resume() { s_resetPacer.store(true, std::memory_order_relaxed); s_paused.store(false); }
 
 bool RetroCore::IsLoaded() const { return s_loaded.load(); }
 bool RetroCore::IsInitialized() const { return s_initialized.load(); }
@@ -425,6 +499,7 @@ bool RetroCore::LoadGameInternal(const std::wstring& uwpPath, const std::vector<
     if (av.timing.fps > 0)
         s_targetFps.store(av.timing.fps);
 
+    s_resetPacer.store(true, std::memory_order_relaxed);
     s_loaded.store(true);
     s_lastPresentedSeq.store(0, std::memory_order_release);
     spdlog::debug("[RetroCore] retro_load_game SUCCESS");
@@ -439,6 +514,7 @@ void RetroCore::UnloadGameInternal()
         return;
     }
     spdlog::debug("[RetroCore] UnloadGameInternal");
+    s_resetPacer.store(true, std::memory_order_relaxed);
     s_loaded.store(false);
     s_lastPresentedSeq.store(0, std::memory_order_release);
     retro_unload_game();
@@ -469,18 +545,42 @@ void RetroCore::RunFrame()
     s_frameMouseY.store(s_mouseRelY.exchange(0));
     s_frameMouseWheel.store(s_mouseWheel.exchange(0));
 
-    LARGE_INTEGER t1, t2, freq;
-    QueryPerformanceFrequency(&freq);
+    s_curFrameAudioMs = 0.0f;
+    s_curFrameVideoMs = 0.0f;
+    s_curFrameAudioFrames = 0;
+    s_curFrameDropped = 0;
+
+    LARGE_INTEGER t1, t2;
     QueryPerformanceCounter(&t1);
     retro_run();
     QueryPerformanceCounter(&t2);
 
-    s_emulatedFrameCount.fetch_add(1);
+    s_curFrameRunMs = (float)QpcToMs(t2.QuadPart - t1.QuadPart);
+    uint64_t totalFrames = s_emulatedFrameCount.fetch_add(1) + 1;
+
+    // Rolling 1-second measured emulation FPS
+    static LARGE_INTEGER s_fpsWinStart = {};
+    static uint64_t s_fpsWinFrames = 0;
+    if (s_fpsWinStart.QuadPart == 0)
+    {
+        s_fpsWinStart = t2;
+        s_fpsWinFrames = totalFrames;
+    }
+    else
+    {
+        double elapsedMs = QpcToMs(t2.QuadPart - s_fpsWinStart.QuadPart);
+        if (elapsedMs >= 1000.0)
+        {
+            double df = (double)(totalFrames - s_fpsWinFrames);
+            s_emuFpsMeasured.store(df * 1000.0 / elapsedMs, std::memory_order_relaxed);
+            s_fpsWinStart = t2;
+            s_fpsWinFrames = totalFrames;
+        }
+    }
 
     if ((frameCount % 600) == 0)
     {
-        double ms = (double)(t2.QuadPart - t1.QuadPart) * 1000.0 / freq.QuadPart;
-        spdlog::debug("[RetroCore] RunFrame #{} took {:.1f}ms", frameCount, ms);
+        spdlog::debug("[RetroCore] RunFrame #{} took {:.1f}ms", frameCount, s_curFrameRunMs);
     }
 }
 
@@ -537,7 +637,41 @@ bool RetroCore::ConsumeUnloadEvent() { return s_emuUnloaded.exchange(false); }
 bool RetroCore::IsLoadInProgress() { return s_loadInProgress.load(); }
 int RetroCore::ConsumeLoadResult() { return s_loadResult.exchange(-1); }
 bool RetroCore::IsOSDActive() { return s_osdActive.load(); }
+bool RetroCore::IsPaused() { return s_paused.load(); }
 uint64_t RetroCore::GetEmulatedFrameCount() { return s_emulatedFrameCount.load(); }
+
+RetroCore::EmuPerfSnapshot RetroCore::GetPerfSnapshot(size_t maxSamples)
+{
+    EmuPerfSnapshot snap{};
+    snap.emu_fps = s_emuFpsMeasured.load(std::memory_order_relaxed);
+    snap.target_fps = s_targetFps.load(std::memory_order_relaxed);
+    snap.total_frames = s_emulatedFrameCount.load(std::memory_order_relaxed);
+    snap.pace_behind_count = s_paceBehindCount.load(std::memory_order_relaxed);
+    snap.video_dropped_frames = s_videoDroppedFrames.load(std::memory_order_relaxed);
+
+    uint64_t written = s_perfWriteIdx.load(std::memory_order_acquire);
+    size_t avail = (written < (uint64_t)PERF_HISTORY_SIZE) ? (size_t)written : (size_t)PERF_HISTORY_SIZE;
+    if (maxSamples > 0 && avail > maxSamples)
+        avail = maxSamples;
+    snap.samples.resize(avail);
+    uint64_t start = written - avail;
+    for (size_t i = 0; i < avail; i++)
+        snap.samples[i] = s_perfRing[(start + i) % PERF_HISTORY_SIZE];
+    return snap;
+}
+
+void RetroCore::ResetPerfCounters()
+{
+    s_paceBehindCount.store(0, std::memory_order_relaxed);
+    s_videoDroppedFrames.store(0, std::memory_order_relaxed);
+    s_perfWriteIdx.store(0, std::memory_order_release);
+}
+
+std::map<std::string, std::string> RetroCore::GetOptionsSnapshot()
+{
+    std::lock_guard<std::mutex> lk(s_optionMutex);
+    return s_optionValues;
+}
 double RetroCore::GetTargetFps() const { return s_targetFps.load(); }
 unsigned RetroCore::GetFrameWidth() { return s_latestW.load(); }
 unsigned RetroCore::GetFrameHeight() { return s_latestH.load(); }
@@ -548,39 +682,24 @@ static void RETRO_CALLCONV uwp_log(enum retro_log_level level, const char* fmt, 
     char buf[512];
     va_list args;
     va_start(args, fmt);
-    vsnprintf(buf, sizeof(buf), fmt, args);
+    int n = vsnprintf(buf, sizeof(buf), fmt, args);
     va_end(args);
-#ifdef XB_INSPECTOR_ENABLED
-    auto lv = static_cast<spdlog::level::level_enum>(level);
-    spdlog::log(lv, "{}", buf);
-#else
-    OutputDebugStringA(buf);
-#endif
-}
-
-static const char* retro_env_name(unsigned cmd)
-{
-    switch (cmd)
+    if (n > 0)
     {
-    case RETRO_ENVIRONMENT_GET_VFS_INTERFACE: return "GET_VFS_INTERFACE";
-    case RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY: return "GET_SYSTEM_DIRECTORY";
-    case RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY: return "GET_SAVE_DIRECTORY";
-    case RETRO_ENVIRONMENT_SET_PIXEL_FORMAT: return "SET_PIXEL_FORMAT";
-    case RETRO_ENVIRONMENT_SET_HW_RENDER: return "SET_HW_RENDER";
-    case RETRO_ENVIRONMENT_SET_MESSAGE_EXT: return "SET_MESSAGE_EXT";
-    case RETRO_ENVIRONMENT_SET_KEYBOARD_CALLBACK: return "SET_KEYBOARD_CALLBACK";
-    case RETRO_ENVIRONMENT_GET_THROTTLE_STATE: return "GET_THROTTLE_STATE";
-    case RETRO_ENVIRONMENT_GET_LOG_INTERFACE: return "GET_LOG_INTERFACE";
-    case RETRO_ENVIRONMENT_SHUTDOWN: return "SHUTDOWN";
-    case RETRO_ENVIRONMENT_SET_VARIABLE: return "SET_VARIABLE";
-    case RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2: return "SET_CORE_OPTIONS_V2";
-    case RETRO_ENVIRONMENT_SET_CORE_OPTIONS: return "SET_CORE_OPTIONS";
-    case RETRO_ENVIRONMENT_SET_VARIABLES: return "SET_VARIABLES";
-    case RETRO_ENVIRONMENT_GET_VARIABLE: return "GET_VARIABLE";
-    case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE: return "GET_VARIABLE_UPDATE";
-    case RETRO_ENVIRONMENT_SET_CORE_OPTIONS_UPDATE_DISPLAY_CALLBACK: return "SET_CORE_OPTIONS_UPDATE_DISPLAY_CALLBACK";
-    default: return "UNKNOWN";
+        size_t len = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1;
+        while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r'))
+            buf[--len] = '\0';
     }
+    spdlog::level::level_enum lv = spdlog::level::info;
+    switch (level)
+    {
+    case RETRO_LOG_DEBUG: lv = spdlog::level::debug; break;
+    case RETRO_LOG_INFO:  lv = spdlog::level::info;  break;
+    case RETRO_LOG_WARN:  lv = spdlog::level::warn;  break;
+    case RETRO_LOG_ERROR: lv = spdlog::level::err;   break;
+    default: break;
+    }
+    spdlog::log(lv, "{}", buf);
 }
 
 void RetroCore::SetKeyState(unsigned key, bool down)
@@ -654,8 +773,6 @@ void RetroCore::SetOptionValue(const char* key, const char* value)
 
 int RetroCore::retro_env(unsigned cmd, void* data)
 {
-    spdlog::debug("[RetroCore] retro_env cmd={}({})", cmd, retro_env_name(cmd));
-
     switch (cmd)
     {
     case RETRO_ENVIRONMENT_GET_VFS_INTERFACE:
@@ -728,24 +845,17 @@ int RetroCore::retro_env(unsigned cmd, void* data)
     case RETRO_ENVIRONMENT_GET_THROTTLE_STATE:
     {
         auto* state = static_cast<retro_throttle_state*>(data);
-        float refresh = s_displayRefreshRate.load();
         double core = s_targetFps.load();
-        // Self-consistent with PaceFrame(). VSync caps the rate only when
-        // the display is SLOWER than the core fps (RetroArch runloop.c:3410);
-        // otherwise the core fps governs. The core then generates exactly
-        // sample_rate/rate samples per frame, matching the 48 kHz device, so
-        // the audio ring stays balanced. Mode is VSYNC in the capped case,
-        // NONE otherwise — both mean the emulation thread is the pace clock.
-        if (s_vsyncEnabled.load() && refresh > 0.0f && (double)refresh < core)
-        {
-            state->mode = RETRO_THROTTLE_VSYNC;
-            state->rate = refresh;
-        }
-        else
-        {
-            state->mode = RETRO_THROTTLE_NONE;
-            state->rate = (float)core;
-        }
+        if (!(core > 1.0))
+            core = 60.0;
+        // Self-consistent with PaceFrame(): emulation runs on its own thread at
+        // the core's native fps (e.g. 70.09Hz) regardless of display refresh.
+        // Reporting display refresh (60Hz) here while PaceFrame() runs at 70Hz
+        // makes the core emit 48000/60=800 samples/frame at 70Hz, overflowing
+        // the 48ms XAudio2 ring every ~7 frames and stalling ~29ms (capping
+        // effective speed to 60fps / 85.6%).
+        state->mode = RETRO_THROTTLE_NONE;
+        state->rate = (float)core;
         return 1;
     }
     case RETRO_ENVIRONMENT_GET_LOG_INTERFACE:
@@ -789,7 +899,6 @@ int RetroCore::retro_env(unsigned cmd, void* data)
             if (!strcmp(var->key, "dosbox_pure_menu_time"))
             {
                 var->value = OVERRIDE_MENU_TIME;
-                spdlog::debug("[RetroCore]   GET_VARIABLE(menu_time) = -1");
                 return 1;
             }
 
@@ -800,12 +909,10 @@ int RetroCore::retro_env(unsigned cmd, void* data)
                 if (!it->second.empty())
                 {
                     var->value = it->second.c_str();
-                    spdlog::debug("[RetroCore]   GET_VARIABLE({}) = {}", var->key, it->second);
                     return 1;
                 }
                 // Empty value means "use default" — fall through to return 0
             }
-            spdlog::debug("[RetroCore]   GET_VARIABLE({}) = NOT FOUND", var->key);
         }
         return 0;
     }
@@ -838,7 +945,6 @@ int RetroCore::retro_env(unsigned cmd, void* data)
         return 1;
     }
     default:
-        spdlog::debug("[RetroCore]   UNSUPPORTED env cmd={}", cmd);
         return 0;
     }
 }
@@ -913,7 +1019,14 @@ void RetroCore::retro_video(const void* data, unsigned w, unsigned h, size_t pit
         }
     }
     if (target < 0)
+    {
+        s_videoDroppedFrames.fetch_add(1, std::memory_order_relaxed);
+        s_curFrameDropped = 1;
         return; // all slots busy reading/writing — drop this frame
+    }
+
+    LARGE_INTEGER vt1, vt2;
+    QueryPerformanceCounter(&vt1);
 
     unsigned bpp = (unsigned)(pitch / w);
     if (bpp == 0)
@@ -942,6 +1055,9 @@ void RetroCore::retro_video(const void* data, unsigned w, unsigned h, size_t pit
     s_latestH.store(h);
     s_frameSeq[target].store(++g_frameSeqCounter, std::memory_order_release);
     s_frameState[target].store(2, std::memory_order_release);
+
+    QueryPerformanceCounter(&vt2);
+    s_curFrameVideoMs += (float)QpcToMs(vt2.QuadPart - vt1.QuadPart);
 }
 
 void RetroCore::SetAudioOutput(XAudio2Output* output)
@@ -951,10 +1067,15 @@ void RetroCore::SetAudioOutput(XAudio2Output* output)
 
 size_t RetroCore::retro_audio(const int16_t* data, size_t frames)
 {
-    // RetroArch audio-backpressure model: Write() blocks inside retro_run
-    // when the ring is full, so the audio clock paces the emulator.
+    s_curFrameAudioFrames += (uint32_t)frames;
     if (s_audioOutput)
+    {
+        LARGE_INTEGER at1, at2;
+        QueryPerformanceCounter(&at1);
         s_audioOutput->Write(data, (uint32_t)frames);
+        QueryPerformanceCounter(&at2);
+        s_curFrameAudioMs += (float)QpcToMs(at2.QuadPart - at1.QuadPart);
+    }
     return frames;
 }
 
