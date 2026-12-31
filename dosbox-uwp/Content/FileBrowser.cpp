@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "FileBrowser.h"
+#include "FileBrowserHelpers.h"
 #include "SettingsManager.h"
 #include <algorithm>
 #include <cmath>
@@ -9,39 +10,8 @@ using namespace Microsoft::WRL;
 using namespace Windows::ApplicationModel;
 using namespace Windows::Storage;
 
-// Supported file extensions for DOS games
-static const wchar_t* s_supportedExts[] = {
-    L".zip", L".dosz", L".exe", L".com", L".bat",
-    L".iso", L".chd",  L".cue", L".img", L".ima",
-    L".vhd", L".conf"
-};
-static const int s_numExts = sizeof(s_supportedExts) / sizeof(s_supportedExts[0]);
-
-static bool WideEqualsIgnoreCase(const std::wstring& a, const wchar_t* b)
-{
-    if (a.size() != wcslen(b)) return false;
-    for (size_t i = 0; i < a.size(); i++)
-        if (towlower(a[i]) != towlower(b[i])) return false;
-    return true;
-}
-
-static bool HasSupportedExtension(const std::wstring& name)
-{
-    size_t dot = name.rfind(L'.');
-    if (dot == std::wstring::npos) return false;
-    std::wstring ext = name.substr(dot);
-    for (int i = 0; i < s_numExts; i++)
-        if (WideEqualsIgnoreCase(ext, s_supportedExts[i])) return true;
-    return false;
-}
-
-// Path utilities
-static std::wstring EnsureTrailingSlash(const std::wstring& path)
-{
-    if (!path.empty() && path.back() != L'\\' && path.back() != L'/')
-        return path + L"\\";
-    return path;
-}
+using dosbox_uwp::filebrowser_detail::HasSupportedExtension;
+using dosbox_uwp::filebrowser_detail::EnsureTrailingSlash;
 
 FileBrowser::FileBrowser()
 {
@@ -80,33 +50,7 @@ bool FileBrowser::PassesExtensionFilter(const std::wstring& name)
 
 std::wstring FileBrowser::GetParentPath(const std::wstring& path)
 {
-    if (path.empty()) return path;
-
-    std::wstring p = path;
-    // Remove trailing slash
-    while (!p.empty() && (p.back() == L'\\' || p.back() == L'/'))
-        p.pop_back();
-
-    size_t lastSlash = p.rfind(L'\\');
-    if (lastSlash == std::wstring::npos)
-        lastSlash = p.rfind(L'/');
-
-    if (lastSlash == std::wstring::npos)
-    {
-        // Root of a drive like "C:" — return empty to go back to drive list
-        if (p.size() == 2 && p[1] == L':')
-        {
-            spdlog::debug("[FileBrowser] Parent of drive root '{}' -> root list", std::string(p.begin(), p.end()));
-            return L"";
-        }
-        return L"";
-    }
-
-    std::wstring parent = p.substr(0, lastSlash + 1);
-    spdlog::debug("[FileBrowser] Parent of '{}' -> '{}'",
-        std::string(path.begin(), path.end()),
-        std::string(parent.begin(), parent.end()));
-    return parent;
+    return dosbox_uwp::filebrowser_detail::ComputeParentPath(path);
 }
 
 void FileBrowser::ScanDirectory(const std::wstring& path)

@@ -76,3 +76,5 @@ distribute/
 dosbox-uwp_*_x64.zip
 
 session.txt
+
+out/
