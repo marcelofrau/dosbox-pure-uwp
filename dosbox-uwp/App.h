@@ -46,11 +46,17 @@ namespace dosbox_uwp
 		void OnDisplayContentsInvalidated(Windows::Graphics::Display::DisplayInformation^ sender, Platform::Object^ args);
 
 	private:
+		Windows::Foundation::IAsyncOperation<bool>^ ReturnToFrontend();
+		void RequestExitToFrontend();
+
 		std::shared_ptr<DX::DeviceResources> m_deviceResources;
 		std::unique_ptr<dosbox_uwpMain> m_main;
 		bool m_windowClosed;
 		bool m_windowVisible;
 		bool m_ctrlHeld = false;
+		bool m_exitRequested = false;
+		Platform::String^ m_launchOnExit = L"";
+		std::wstring m_pendingProtocolRom;
 		// Keeps the Xbox/display from dimming while the app is in the foreground.
 		Windows::System::Display::DisplayRequest^ m_displayRequest = nullptr;
 

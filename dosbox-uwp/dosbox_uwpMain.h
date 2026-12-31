@@ -40,6 +40,9 @@ namespace dosbox_uwp
         FrontendMenu& GetMenu() { return m_menu; }
         void LoadRom(const std::wstring& path, std::vector<uint8_t> romData, const std::wstring& originalPath = {});
         void QueueLoadRom(const std::wstring& path, std::vector<uint8_t> romData, const std::wstring& originalPath = {});
+        void QueueProtocolRom(const std::wstring& path);
+        void SetReturnToFrontendCallback(std::function<void()> cb) { m_onReturnToFrontend = std::move(cb); }
+        void SetHasLaunchOnExit(bool enabled) { m_hasLaunchOnExit = enabled; }
         void ProcessPendingLoad();
         void PauseEmulation();
         void ResumeEmulation();
@@ -157,6 +160,12 @@ namespace dosbox_uwp
         // Requested game paths (async load — UI keeps them for history/menu)
         std::wstring m_lastRequestedPath;
         std::wstring m_lastRequestedOrigPath;
+
+        // URI protocol launch state (LaunchPass, RetroPass, ES-DE)
+        std::wstring m_protocolRomPending;
+        bool m_hasLaunchOnExit = false;
+        bool m_returningToFrontend = false;
+        std::function<void()> m_onReturnToFrontend;
 
         // Software frame limiter (0=off, 60=60Hz, 70=70Hz). >0 forces vsync off
         // (audio-master pacing); value no longer drives the loop directly.

@@ -93,6 +93,7 @@ namespace dosbox_uwp
         void SetBiosInfo(const std::vector<std::wstring>& lines) { m_biosLines = lines; }
         bool IsBootAnimComplete() const { return m_animPhase >= ANIM_COMPLETE; }
         bool IsBeepGracePeriod() const { return m_beepPlayed && (GetTickCount64() - m_animCompleteTick) < 300; }
+        void SetSuppressPanelForAutoboot(bool suppress) { m_suppressPanelForAutoboot = suppress; }
         void ResetBootAnim() { m_animPhase = ANIM_INITIAL_DELAY; m_animStartTick = GetTickCount64(); m_beepPlayed = false; }
         IDWriteFontCollection* GetFontCollection() const { return m_fontCollection.Get(); }
 
@@ -118,6 +119,7 @@ namespace dosbox_uwp
 
         bool m_visible = true;
         bool m_coreLoadedPrev = false;
+        bool m_suppressPanelForAutoboot = false;
 
         // Toast feedback
         std::wstring m_toastMsg;

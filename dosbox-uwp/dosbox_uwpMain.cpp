@@ -134,8 +134,16 @@ dosbox_uwpMain::dosbox_uwpMain(const std::shared_ptr<DX::DeviceResources>& devic
         ActivateLoadingScreen();
         QueueLoadRom(path, {}, path);
     };
-    m_menu.onExit = []() {
-        CoreApplication::Exit();
+    m_menu.onExit = [this]() {
+        if (m_onReturnToFrontend)
+        {
+            m_returningToFrontend = true;
+            m_onReturnToFrontend();
+        }
+        else
+        {
+            CoreApplication::Exit();
+        }
     };
     m_menu.onBeep = [this]() {
         const int sampleRate = 48000;
@@ -694,7 +702,35 @@ void dosbox_uwpMain::Update()
             }
 
             m_loadState = LOAD_IDLE;
+            m_menu.SetSuppressPanelForAutoboot(false);
+            if (m_hasLaunchOnExit && m_onReturnToFrontend && !m_returningToFrontend)
+            {
+                spdlog::info("[Protocol] Game unloaded; returning to frontend");
+                m_returningToFrontend = true;
+                m_onReturnToFrontend();
+                return;
+            }
             m_menu.Show();
+        }
+
+        // Launch protocol-requested ROM as soon as the BIOS POST splash finishes.
+        if (!m_protocolRomPending.empty() && m_loadState == LOAD_IDLE &&
+            m_menu.IsBootAnimComplete() && !m_menu.IsBeepGracePeriod())
+        {
+            std::wstring path = std::move(m_protocolRomPending);
+            m_protocolRomPending.clear();
+            int64_t fileSize = -1;
+            bool exists = uwp_file_exists(path.c_str(), &fileSize);
+            std::string pathUtf8;
+            int len = WideCharToMultiByte(CP_UTF8, 0, path.c_str(), (int)path.size(), nullptr, 0, nullptr, nullptr);
+            if (len > 0) {
+                pathUtf8.resize((size_t)len);
+                WideCharToMultiByte(CP_UTF8, 0, path.c_str(), (int)path.size(), &pathUtf8[0], len, nullptr, nullptr);
+            }
+            spdlog::info("[Protocol] Launching queued ROM '{}' exists={} size={}",
+                pathUtf8, exists ? 1 : 0, exists ? fileSize : -1);
+            ActivateLoadingScreen();
+            QueueLoadRom(path, {}, path);
         }
 
         // Async load completion: the emulation thread ran retro_load_game.
@@ -750,6 +786,8 @@ void dosbox_uwpMain::Update()
                 m_loadState = LOAD_FAILED;
                 m_loadingActive = false;
                 m_loadingDisc.Reset();
+                m_menu.SetSuppressPanelForAutoboot(false);
+                m_menu.Show();
             }
         }
 
@@ -1491,6 +1529,14 @@ void dosbox_uwpMain::OnDeviceRestored()
     m_retroScreen->CreateDeviceDependentResources();
     CreateWindowSizeDependentResources();
     // disc loaded lazily in RenderLoadingScreen via EnsureLoadingDisc()
+}
+
+void dosbox_uwpMain::QueueProtocolRom(const std::wstring& path)
+{
+    if (path.empty()) return;
+    m_protocolRomPending = path;
+    if (!m_menu.IsBootAnimComplete())
+        m_menu.SetSuppressPanelForAutoboot(true);
 }
 
 void dosbox_uwpMain::ProcessPendingLoad()

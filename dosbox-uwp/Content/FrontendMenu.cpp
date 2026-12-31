@@ -1138,7 +1138,7 @@ void FrontendMenu::RenderFullScreen(ID2D1DeviceContext* d2d, IDWriteFactory* dwr
     m_biosLinesToShow = linesToShow;
     m_animMemoryDisplayedKB = memDisplayedKB;
 
-    bool showPanel = (m_animPhase >= ANIM_COMPLETE);
+    bool showPanel = (m_animPhase >= ANIM_COMPLETE) && !m_suppressPanelForAutoboot;
 
     // Panel metrics (computed early for BIOS text width regardless of visibility)
     float panelW = screenW * PANEL_WIDTH_RATIO;
