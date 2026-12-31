@@ -1,100 +1,199 @@
+<#
+.SYNOPSIS
+    Installs the newest AppPackages\dosbox-uwp\dosbox-uwp_*_x64[_Debug].msix on an Xbox in Dev Mode
+    through the Device Portal (:11443) and launches it.
+
+.DESCRIPTION
+    Credentials and console IP come from parameters, environment variables, or a
+    gitignored .env at the repo root (XBOX_IP, XBOX_PORT, XBOX_USER, XBOX_PASS).
+    Never commit .env.
+
+    Tip: the real cold-start test is launching from the Dev Home tile with no
+    debugger attached; this script's launch is a convenience, not that test.
+
+.EXAMPLE
+    pwsh -NoProfile -File scripts/deploy-xbox.ps1
+    pwsh -NoProfile -File scripts/deploy-xbox.ps1 -Build
+    pwsh -NoProfile -File scripts/deploy-xbox.ps1 -Build -Configuration Debug -CleanInstall
+    pwsh -NoProfile -File scripts/deploy-xbox.ps1 -NoLaunch
+#>
+[CmdletBinding()]
 param(
-    [ValidateSet('Debug','Release')][string]$Configuration = 'Release',
-    [ValidateSet('x64')][string]$Platform = 'x64'
+    [string]$XboxIp = $env:XBOX_IP,
+    [int]$PortalPort = 11443,
+    [string]$User = $env:XBOX_USER,
+    [string]$Pass = $env:XBOX_PASS,
+    [ValidateSet('Debug', 'Release')][string]$Configuration = 'Release',
+    [string]$PackagePath = '',
+    [switch]$Build,
+    [switch]$NoBump,
+    [switch]$NoLaunch,
+    [switch]$CleanInstall
 )
 
 $ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
 
-# ── Read version ──
-$versionFile = Join-Path $PSScriptRoot '..\version.txt'
-if (!(Test-Path $versionFile)) { Write-Error "version.txt not found"; exit 1 }
-$version = (Get-Content $versionFile -Raw).Trim()
-
-# ── Load .env ──
-$envPath = Join-Path $PSScriptRoot '..\.env'
-if (!(Test-Path $envPath)) { Write-Error ".env not found at $envPath"; exit 1 }
-Get-Content $envPath | ForEach-Object {
-    $kv = $_ -split '=', 2
-    if ($kv[0]) { Set-Item -Path "env:$($kv[0])" -Value $kv[1] }
+$pkgName = '81ef2129-2f08-4d22-9816-050b2b62b308'
+$root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$envFile = Join-Path $root '.env'
+if (Test-Path $envFile) {
+    foreach ($line in Get-Content $envFile) {
+        if ($line -match '^\s*([^#=]+?)\s*=\s*(.*)\s*$') {
+            $k = $Matches[1].Trim()
+            $v = $Matches[2].Trim().Trim('"').Trim("'")
+            if ($k -eq 'XBOX_IP' -and -not $XboxIp) { $XboxIp = $v }
+            if ($k -eq 'XBOX_PORT' -and $v -and -not $PSBoundParameters.ContainsKey('PortalPort')) { $PortalPort = [int]$v }
+            if ($k -eq 'XBOX_USER' -and -not $User) { $User = $v }
+            if ($k -eq 'XBOX_PASS' -and -not $Pass) { $Pass = $v }
+        }
+    }
 }
-$xboxIp = $env:XBOX_IP
-$xboxUser = $env:XBOX_USER
-$xboxPass = $env:XBOX_PASS
-if (!$xboxIp -or !$xboxUser -or !$xboxPass) {
-    Write-Error ".env missing XBOX_IP, XBOX_USER, or XBOX_PASS"; exit 1
+if (-not $XboxIp) { throw 'Provide -XboxIp or set XBOX_IP in .env (copy from .env.example).' }
+
+if ($Build) {
+    $buildArgs = @{ Configuration = $Configuration; Platform = 'x64' }
+    if ($NoBump) { $buildArgs['NoBump'] = $true }
+    & (Join-Path $PSScriptRoot 'build.ps1') @buildArgs
+    if ($LASTEXITCODE -ne 0) { throw "Build failed ($LASTEXITCODE)" }
 }
 
-$base64 = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes("${xboxUser}:${xboxPass}"))
-$headers = @{ Authorization = "Basic $base64" }
-$baseUri = "https://${xboxIp}:11443"
-
-# ── Build (PreBuildEvent increments version) ──
-$root = Split-Path -Parent $PSScriptRoot
-$sln = Join-Path $root 'dosbox-pure-unleashed-uwp.sln'
-$vsPath = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" `
-    -latest -requires Microsoft.Component.MSBuild -property installationPath
-$msbuild = Join-Path $vsPath 'MSBuild\Current\Bin\MSBuild.exe'
-
-Write-Host "=== Build $Configuration|x64 ===" -ForegroundColor Cyan
-& $msbuild $sln /p:Configuration=$Configuration /p:Platform=$Platform /nowarn:MSB4011 /nologo
-if ($LASTEXITCODE -ne 0) { Write-Error "Build failed"; exit 1 }
-
-# ── Read version AFTER build ──
-$version = (Get-Content $versionFile -Raw).Trim()
-
-# ── Locate MSIX ──
-$configSuffix = if ($Configuration -eq 'Debug') { '_Debug' } else { '' }
-$pkgDir = Join-Path $root "AppPackages\dosbox-uwp\dosbox-uwp_${version}_${Platform}${configSuffix}_Test"
-$msix = Join-Path $pkgDir "dosbox-uwp_${version}_${Platform}${configSuffix}.msix"
-
-# Fallback: glob
-if (!(Test-Path $msix)) {
-    $found = Get-ChildItem (Join-Path $root "AppPackages\dosbox-uwp") -Directory -Filter "dosbox-uwp_*_${Platform}_*" -ErrorAction SilentlyContinue |
+if ($PackagePath) {
+    if (-not (Test-Path -LiteralPath $PackagePath)) { throw "Package not found: $PackagePath" }
+    $msix = Get-Item -LiteralPath $PackagePath
+} else {
+    $pkgRoot = Join-Path $root 'AppPackages\dosbox-uwp'
+    if (-not (Test-Path $pkgRoot)) { throw "No AppPackages\dosbox-uwp folder found; run scripts/build.ps1 -Configuration $Configuration first." }
+    $suffix = if ($Configuration -eq 'Debug') { '_Debug' } else { '' }
+    $msix = Get-ChildItem $pkgRoot -Recurse -Filter "dosbox-uwp_*_x64${suffix}.msix" |
         Sort-Object LastWriteTime -Descending | Select-Object -First 1
-    if ($found) {
-        $f = Get-ChildItem $found.FullName -Filter "*.msix" | Select-Object -First 1
-        if ($f) { $msix = $f.FullName; $pkgDir = $found.FullName }
+    if (-not $msix) {
+        throw "No dosbox-uwp_*_x64${suffix}.msix found under $pkgRoot; run scripts/build.ps1 -Configuration $Configuration first."
     }
 }
 
-if (!(Test-Path $msix)) { Write-Error "MSIX not found after build"; exit 1 }
-Write-Host "MSIX: $msix" -ForegroundColor Cyan
+$base = "https://${XboxIp}:${PortalPort}"
+$auth = if ($User) { @('-u', "${User}:${Pass}") } else { @() }
 
-# ── Upload via WDP REST API ──
-Write-Host "=== Deploy to $xboxIp ===" -ForegroundColor Cyan
+Write-Host "Connecting to Device Portal at $base ..." -ForegroundColor Cyan
+$hdr = (& curl.exe -s -k --connect-timeout 10 @auth -D - -o NUL "$base/api/os/info") -join "`n"
+if ($hdr -notmatch 'HTTP/[\d.]+\s+200') {
+    throw "Failed to reach Device Portal at $base (check Xbox Dev Mode, IP, and credentials). Response: $($hdr -split "`n" | Select-Object -First 1)"
+}
+$csrf = if ($hdr -match 'CSRF-Token=([^;\r\n]+)') { $Matches[1] } else { '' }
+$csrfArgs = if ($csrf) { @('-H', "X-CSRF-Token: $csrf", '-H', "Cookie: CSRF-Token=$csrf") } else { @() }
+
+# Terminate any running DOSBox Pure instance cleanly before uploading.
 try {
-    Invoke-RestMethod -Uri "${baseUri}/api/app/packagemanager/package" -Method POST -Headers $headers `
-        -Form @{ package = Get-Item -LiteralPath $msix } -SkipCertificateCheck | Out-Null
-    Write-Host "Deploy OK" -ForegroundColor Green
+    $procsJson = (& curl.exe -s -k @auth "$base/api/resourcemanager/processes") -join "`n"
+    if ($procsJson) {
+        $procs = ($procsJson | ConvertFrom-Json).Processes
+        $running = $procs | Where-Object {
+            ($null -ne $_.PSObject.Properties['PackageFullName'] -and $_.PackageFullName -like "${pkgName}_*")
+        } | Select-Object -First 1
+        if ($running) {
+            Write-Host "Stopping running instance: $($running.PackageFullName) ..." -ForegroundColor DarkGray
+            $b64Stop = [Uri]::EscapeDataString([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($running.PackageFullName)))
+            & curl.exe -s -k @auth @csrfArgs -X DELETE "$base/api/taskmanager/app?package=$b64Stop" | Out-Null
+            Start-Sleep -Seconds 1
+        }
+    }
 } catch {
-    Write-Error "Deploy failed: $_"
-    Write-Host "`nCheck:"
-    Write-Host "  - Xbox Dev Mode: ON"
-    Write-Host "  - Dev Mode Home → Remote Access: enabled"
-    Write-Host "  - PC & Xbox same network"
-    Write-Host "  - Test: curl -k ${baseUri}/api/os/info"
-    exit 1
+    Write-Warning "Could not check/stop running instance (continuing): $_"
 }
 
-# ── Find installed package and launch ──
-Write-Host "=== Launch ===" -ForegroundColor Cyan
-try {
-    $installed = Invoke-RestMethod -Uri "${baseUri}/api/app/packagemanager/packages" `
-        -Method GET -Headers $headers -SkipCertificateCheck
-    $pkg = $installed.Packages | Where-Object { $_.PackageFamilyName -like "*81ef2129*" } | Select-Object -First 1
-    if (!$pkg) {
-        Write-Warning "Package installed but not found via API. Start manually."
-        Write-Host "Manual: Xbox Dev Mode Home → your tile → launch"
-        exit 0
+if ($CleanInstall) {
+    $pkgsJson = ((& curl.exe -s -k @auth "$base/api/app/packagemanager/packages") -join "`n") | ConvertFrom-Json
+    $existing = $pkgsJson.InstalledPackages | Where-Object {
+        $null -ne $_.PSObject.Properties['PackageFullName'] -and $_.PackageFullName -like "${pkgName}_*"
+    } | Select-Object -First 1
+    if ($existing) {
+        Write-Host "CleanInstall: uninstalling $($existing.PackageFullName) ..." -ForegroundColor Yellow
+        $oldEnc = [Uri]::EscapeDataString($existing.PackageFullName)
+        & curl.exe -s -k @auth @csrfArgs -X DELETE "$base/api/app/packagemanager/package?package=$oldEnc" | Out-Null
+        Start-Sleep -Seconds 2
     }
-    $launchBody = @{
-        AppId = "App"
-        PackageFamilyName = $pkg.PackageFamilyName
-    } | ConvertTo-Json
-    Invoke-RestMethod -Uri "${baseUri}/api/taskmanager/app" -Method POST -Headers $headers `
-        -Body $launchBody -ContentType "application/json" -SkipCertificateCheck | Out-Null
-    Write-Host "Launched: $($pkg.PackageFamilyName)" -ForegroundColor Green
-} catch {
-    Write-Warning "Launch failed: $_"
-    Write-Host "Manual: Xbox Dev Mode Home → your tile → launch"
+}
+
+function Wait-DeployState {
+    param([int]$MaxSeconds = 90, [switch]$AllowInUse)
+    for ($i = 0; $i -lt $MaxSeconds; $i++) {
+        Start-Sleep -Seconds 1
+        $raw = (& curl.exe -s -k -w "`nHTTP_CODE:%{http_code}" @auth "$base/api/app/packagemanager/state") -join "`n"
+        if ($raw -match 'HTTP_CODE:204') { continue }
+        if ($raw -match 'HTTP_CODE:200') {
+            $body = ($raw -replace "`nHTTP_CODE:.*$", '').Trim()
+            if (-not $body) { return 'ok' }
+            $state = $body | ConvertFrom-Json
+            if ($null -ne $state.PSObject.Properties['Success'] -and $state.Success -eq $true) {
+                return 'ok'
+            }
+            $reason = if ($null -ne $state.PSObject.Properties['Reason']) { [string]$state.Reason } else { $body }
+            if ($AllowInUse -and ($reason -match '0x80073D02' -or $state.Code -eq -2147009278)) {
+                return 'in-use'
+            }
+            throw "Device Portal install failed: $reason"
+        }
+    }
+    return 'timeout'
+}
+
+# 1. Install x64 framework dependencies sequentially before the main MSIX.
+$depsDir = Join-Path $msix.Directory.FullName 'Dependencies\x64'
+if (Test-Path $depsDir) {
+    $deps = @(Get-ChildItem $depsDir -Filter '*.appx' | Sort-Object Name)
+    foreach ($dep in $deps) {
+        Write-Host "Ensuring dependency: $($dep.Name) ..." -ForegroundColor DarkGray
+        $depEnc = [Uri]::EscapeDataString($dep.Name)
+        $depOut = (& curl.exe -s -k -w "`nHTTP_CODE:%{http_code}" @auth @csrfArgs -X POST "$base/api/app/packagemanager/package?package=$depEnc" -F "file=@$($dep.FullName);filename=$($dep.Name)") -join "`n"
+        if ($depOut -notmatch 'HTTP_CODE:20[02]') {
+            Write-Warning "Dependency upload $($dep.Name) returned: $($depOut.Trim())"
+            continue
+        }
+        $depRes = Wait-DeployState -MaxSeconds 30 -AllowInUse
+        if ($depRes -eq 'in-use') {
+            Write-Host "  already installed (in use by shell), skipped." -ForegroundColor DarkGray
+        } elseif ($depRes -eq 'ok') {
+            Write-Host "  installed." -ForegroundColor DarkGray
+        }
+    }
+}
+
+# 2. Upload the main MSIX as a single-file multipart POST.
+$sizeMb = [math]::Round($msix.Length / 1MB, 2)
+Write-Host "Uploading $($msix.Name) ($sizeMb MB) to $base ..." -ForegroundColor Cyan
+$name = [Uri]::EscapeDataString($msix.Name)
+$out = (& curl.exe -s -k -w "`nHTTP_CODE:%{http_code}" @auth @csrfArgs -X POST "$base/api/app/packagemanager/package?package=$name" -F "file=@$($msix.FullName);filename=$($msix.Name)") -join "`n"
+if ($out -notmatch 'HTTP_CODE:20[02]') {
+    throw "Upload failed: $out"
+}
+
+$ver = if ($msix.Name -match '_(\d+\.\d+\.\d+\.\d+)_') { $Matches[1] } else { '' }
+Write-Host "Waiting for DOSBox Pure $ver to register ..." -ForegroundColor Cyan
+Wait-DeployState -MaxSeconds 90 | Out-Null
+
+$pkg = $null
+for ($i = 0; $i -lt 30 -and -not $pkg; $i++) {
+    $json = ((& curl.exe -s -k @auth "$base/api/app/packagemanager/packages") -join "`n") | ConvertFrom-Json
+    $pkg = $json.InstalledPackages | Where-Object {
+        if ($ver) { $_.PackageFullName -like "${pkgName}_${ver}_*" }
+        else { $_.Name -eq $pkgName -or $_.PackageFullName -like "${pkgName}_*" }
+    } | Select-Object -First 1
+    if (-not $pkg) { Start-Sleep -Seconds 1 }
+}
+if (-not $pkg) {
+    throw "Package $pkgName $ver did not show up in the installed list."
+}
+Write-Host "Installed: $($pkg.PackageFullName)" -ForegroundColor Green
+
+if (-not $NoLaunch) {
+    $appId = [Uri]::EscapeDataString([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($pkg.PackageRelativeId)))
+    $pfn = [Uri]::EscapeDataString([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($pkg.PackageFullName)))
+    $launchOut = (& curl.exe -s -k -w "`nHTTP_CODE:%{http_code}" @auth @csrfArgs -H 'Content-Length: 0' -X POST "$base/api/taskmanager/app?appid=$appId&package=$pfn") -join "`n"
+    if ($launchOut -match 'HTTP_CODE:20[024]') {
+        Write-Host 'Launched (also test a cold start from the Dev Home tile with no debugger).' -ForegroundColor Green
+    } else {
+        Write-Warning "Installed OK, but remote launch returned: $($launchOut.Trim())"
+        Write-Host 'Launch DOSBox Pure once from the Xbox Dev Home tile to register it for your active user.' -ForegroundColor Yellow
+    }
 }
