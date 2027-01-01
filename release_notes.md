@@ -1,4 +1,4 @@
-## 🎮 DOSBox Pure Unleashed 1.2.0.269
+## 🎮 DOSBox Pure Unleashed 1.2.0.270
 
 A new feature release adding `dosboxpure:` URI activation, stronger host-side test coverage, and a modernized workflow for building, running, and managing Xbox/PC deployments.
 
@@ -6,7 +6,7 @@ A new feature release adding `dosboxpure:` URI activation, stronger host-side te
 
 ### ✨ Added
 
-- Added `dosboxpure:` protocol activation for launching or handing content to the UWP application through URI requests.
+- Added `dosboxpure:` protocol activation for launching games through `dosboxpure:?cmd=<command line>&launchOnExit=<frontend URI>`, including LaunchPass/RetroPass-style return support and `forceExit`. See [the URI protocol contract](docs/URI_PROTOCOL.md) for percent-encoding, accepted command forms, warm-activation behavior and limitations.
 - Added host unit tests for protocol parsing, probe responses, file browsing, log rings, settings management, and configuration overrides.
 - Added CI coverage, LLVM coverage reporting, and automated test execution on GitHub Actions.
 - Added unified PowerShell workflows for local builds, PC launch, Xbox deployment, and Xbox Dev Mode management.
@@ -29,7 +29,7 @@ A new feature release adding `dosboxpure:` URI activation, stronger host-side te
 
 Install on an Xbox in Developer Mode:
 
-1. Download `dosbox-uwp_1.2.0.269_x64.zip`.
+1. Download `dosbox-uwp_1.2.0.270_x64.zip`.
 2. Extract the archive.
 3. Open your console's Developer Mode web portal and upload the included MSIX.
 4. Install `Dependencies\x64\Microsoft.VCLibs.x64.14.00.appx` if prompted.
@@ -47,4 +47,4 @@ Install on an Xbox in Developer Mode:
 
 ---
 
-**Full Changelog**: https://github.com/marcelofrau/dosbox-pure-uwp/compare/v1.1.0.265...v1.2.0.269
+**Full Changelog**: https://github.com/marcelofrau/dosbox-pure-uwp/compare/v1.1.0.265...v1.2.0.270

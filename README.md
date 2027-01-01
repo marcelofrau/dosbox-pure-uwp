@@ -58,6 +58,16 @@ Connect a gamepad or use keyboard/mouse. See [Controls](#controls) below.
 
 ---
 
+## URI Protocol Launch
+
+External frontends can launch DOS games with the registered `dosboxpure:` scheme and optionally return to the frontend after the game is unloaded. See [the URI protocol contract](docs/URI_PROTOCOL.md) for the query format, percent-encoding, `forceExit`, warm-activation behavior and validation details.
+
+```text
+dosboxpure:?cmd=dosboxpure.exe%20%22E%3A%5CGames%5CDOS%5CDOOM.zip%22&launchOnExit=LaunchPass%3A
+```
+
+---
+
 ## Creating Compatible ZIP Files
 
 The easiest way to package a DOS game is as a `.zip` file. DOSBox Pure mounts the ZIP as a virtual C: drive.
@@ -186,6 +196,7 @@ Connected via USB or emulated through left stick. Works in all DOS games that us
 | ZIP/ISO/CHD mounting | ✅ Done |
 | Self-signed packaging (MSIX) | ✅ Done |
 | Xbox deployment (WDP REST API) | ✅ Done |
+| `dosboxpure:` frontend protocol activation | ✅ Done |
 | Save states (menu shell) | ⏳ In progress |
 | Network play (IPX) | ⏳ Planned |
 
